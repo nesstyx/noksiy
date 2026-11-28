@@ -22,6 +22,52 @@ use crate::board::{Board, Piece, Color};
 use crate::magic::MagicBitboards;
 use crate::movegen::MoveGenerator;
 
+// --- v1.2.0: кэш пешечной структуры ---
+// Пешечная структура (сдвоенные/изолированные/проходные/отсталые/фаланги)
+// зависит только от расстановки пешек и пересчитывается дорого, а пешки
+// в дереве поиска меняются редко. Кэш — прямого отображения, по инкрементальному
+// pawn-hash (Board::pawn_hash).
+const PAWN_CACHE_SIZE: usize = 1 << 15; // 32768 записей × 24 байта = 768 КБ
+const PAWN_CACHE_MASK: usize = PAWN_CACHE_SIZE - 1;
+
+#[derive(Clone, Copy)]
+struct PawnCacheEntry {
+    hash: u64,
+    mg: [i32; 2], // вклад в MG для белых/чёрных
+    eg: [i32; 2], // вклад в EG для белых/чёрных
+}
+
+impl PawnCacheEntry {
+    const EMPTY: PawnCacheEntry = PawnCacheEntry { hash: 0, mg: [0; 2], eg: [0; 2] };
+}
+
+// --- v1.2.0: кэш полной оценки ---
+// evaluate() полностью детерминирован позицией, а хэш покрывает всё, от
+// чего зависит оценка (расстановка + сторона хода). Прямого отображения,
+// по основному Zobrist-хэшу. На повторных позициях (а в qsearch их большинство)
+// оценка считается мгновенно.
+const EVAL_CACHE_SIZE: usize = 1 << 16; // 65536 записей × 16 байт = 1 МБ
+const EVAL_CACHE_MASK: usize = EVAL_CACHE_SIZE - 1;
+
+#[derive(Clone, Copy)]
+struct EvalCacheEntry {
+    hash: u64,
+    score: i32,
+}
+
+impl EvalCacheEntry {
+    const EMPTY: EvalCacheEntry = EvalCacheEntry { hash: 0, score: 0 };
+}
+
+// thread_local (а не static): у каждого потока своя таблица — безопасно
+// и без блокировок; в cargo test тесты гоняются параллельно.
+thread_local! {
+    static PAWN_CACHE: std::cell::RefCell<Box<[PawnCacheEntry; PAWN_CACHE_SIZE]>> =
+        std::cell::RefCell::new(Box::new([PawnCacheEntry::EMPTY; PAWN_CACHE_SIZE]));
+    static EVAL_CACHE: std::cell::RefCell<Box<[EvalCacheEntry; EVAL_CACHE_SIZE]>> =
+        std::cell::RefCell::new(Box::new([EvalCacheEntry::EMPTY; EVAL_CACHE_SIZE]));
+}
+
 // --- PeSTO: material + piece-square tables (MG/EG) ---
 // Источник: Chess Programming Wiki, "PeSTO's Evaluation Function"
 // (Ronald Friederich / Rofchade), лицензия CC BY-SA 3.0.
@@ -230,6 +276,16 @@ pub struct Evaluator;
 
 impl Evaluator {
     pub fn evaluate(board: &Board) -> i32 {
+        // v1.2.0: сначала — кэш полной оценки
+        let cached = EVAL_CACHE.with(|cache| {
+            let cache = cache.borrow();
+            let e = &cache[(board.hash as usize) & EVAL_CACHE_MASK];
+            if e.hash == board.hash { Some(e.score) } else { None }
+        });
+        if let Some(score) = cached {
+            return score;
+        }
+
         let mut mg = [0i32; 2];
         let mut eg = [0i32; 2];
         let mut phase = 0i32;
@@ -264,11 +320,13 @@ impl Evaluator {
             }
         }
 
-        // Пешечная структура
-        for color in [Color::White, Color::Black] {
-            let (pmg, peg) = Self::pawn_structure(board, color);
-            mg[color as usize] += pmg;
-            eg[color as usize] += peg;
+        // Пешечная структура (v1.2.0: через кэш по пешечному хэшу)
+        {
+            let (pmg, peg) = Self::pawn_structure_cached(board);
+            mg[0] += pmg[0];
+            eg[0] += peg[0];
+            mg[1] += pmg[1];
+            eg[1] += peg[1];
         }
 
         // Ладьи: вертикали и 7-я горизонталь
@@ -309,11 +367,54 @@ impl Evaluator {
         let score = (mg_score * phase + eg_score * (24 - phase)) / 24;
 
         // Возврат с точки зрения стороны, которая ходит (+ темп)
-        if board.side_to_move == Color::White {
+        let score = if board.side_to_move == Color::White {
             score + TEMPO
         } else {
             -score + TEMPO
+        };
+
+        // v1.2.0: сохраняем в кэш полной оценки
+        EVAL_CACHE.with(|cache| {
+            let mut cache = cache.borrow_mut();
+            cache[(board.hash as usize) & EVAL_CACHE_MASK] =
+                EvalCacheEntry { hash: board.hash, score };
+        });
+
+        score
+    }
+
+    /// v1.2.0: пешечная структура обеих сторон через кэш. Ключ — pawn-hash
+    /// (пешки обоих цветов): проходность пешек одной стороны зависит от
+    /// пешек другой, поэтому кэшируются оба вклада одним блоком.
+    fn pawn_structure_cached(board: &Board) -> ([i32; 2], [i32; 2]) {
+        let idx = (board.pawn_hash as usize) & PAWN_CACHE_MASK;
+        let hit = PAWN_CACHE.with(|cache| {
+            let cache = cache.borrow();
+            let e = &cache[idx];
+            if e.hash == board.pawn_hash {
+                Some((e.mg, e.eg))
+            } else {
+                None
+            }
+        });
+        if let Some(v) = hit {
+            return v;
         }
+
+        let w = Self::pawn_structure(board, Color::White);
+        let b = Self::pawn_structure(board, Color::Black);
+        let entry = ([w.0, b.0], [w.1, b.1]);
+
+        PAWN_CACHE.with(|cache| {
+            let mut cache = cache.borrow_mut();
+            cache[idx] = PawnCacheEntry {
+                hash: board.pawn_hash,
+                mg: entry.0,
+                eg: entry.1,
+            };
+        });
+
+        entry
     }
 
     /// Пешечная структура: сдвоенные, изолированные и проходные пешки.

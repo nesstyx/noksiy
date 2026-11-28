@@ -140,11 +140,14 @@ impl TranspositionTable {
 
         // Replacement strategy: replace if:
         // 1. Empty slot
-        // 2. Same position (update)
-        // 3. Old age
-        // 4. Deeper search
+        // 2. Old age (запись из прошлого поиска)
+        // 3. Not shallower search
+        //
+        // v1.2.0: убран особый случай «та же позиция — заменяем всегда»:
+        // qsearch теперь пишет записи depth 0, и они ЗАТИРАЛИ глубокие
+        // записи основной фазы для той же позиции, ухудшая отсечения.
+        // Теперь более мелкая запись не может вытеснить более глубокую.
         let should_replace = entry.hash == 0
-            || entry.hash == hash
             || entry.age < self.current_age
             || depth >= entry.depth;
 

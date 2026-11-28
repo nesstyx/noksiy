@@ -146,6 +146,23 @@ impl Zobrist {
         hash
     }
 
+    /// v1.2.0: полный пересчёт пешечного хэша (эталон для тестов и постановка
+    /// FEN). Только пешки обоих цветов — ни стороны хода, ни рокировок, ни ep:
+    /// пешечная структура от них не зависит.
+    pub fn pawn_hash(board: &Board) -> ZobristHash {
+        let keys = ZobristKeys::get();
+        let mut hash = 0u64;
+        for color in 0..2 {
+            let mut pawns = board.pieces[color][0]; // Piece::Pawn
+            while pawns != 0 {
+                let square = pawns.trailing_zeros() as usize;
+                pawns &= pawns - 1;
+                hash ^= keys.pieces[color][0][square];
+            }
+        }
+        hash
+    }
+
     /// Хэш позиции после null-move (пропуск хода): меняется только сторона
     /// и сбрасывается клетка en passant. Фигуры не трогаются.
     pub fn null_move_hash(board: &Board) -> ZobristHash {

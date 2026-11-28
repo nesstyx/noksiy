@@ -74,6 +74,13 @@ pub struct Board {
 
     /// Инкрементальный Zobrist-хэш позиции (обновляется в make_move).
     pub hash: u64,
+
+    /// v1.2.0: инкрементальный Zobrist-хэш ТОЛЬКО пешек (обоих цветов).
+    /// Ключ для кэша пешечной структуры в оценке: пешки меняются редко,
+    /// а их оценка (сдвоенные/изолированные/проходные/отсталые) — самая
+    /// дорогая часть evaluate(). Поддерживается в make_move так же,
+    /// как и основной хэш.
+    pub pawn_hash: u64,
 }
 
 impl Board {
@@ -92,6 +99,7 @@ impl Board {
             halfmove_clock: 0,
             fullmove_number: 1,
             hash: 0,
+            pawn_hash: 0,
         };
 
         let parts: Vec<&str> = fen.split_whitespace().collect();
@@ -164,6 +172,7 @@ impl Board {
         }
 
         board.hash = crate::zobrist::Zobrist::hash(&board);
+        board.pawn_hash = crate::zobrist::Zobrist::pawn_hash(&board);
         board
     }
 
@@ -202,6 +211,9 @@ impl Board {
         let us = self.side_to_move as usize;
         let them = self.side_to_move.opposite() as usize;
         let mut hash = self.hash;
+        // v1.2.0: пешечный хэш обновляется теми же событиями, что и основной,
+        // но только для пешек (взятия/продвижения/ходы пешек).
+        let mut pawn_hash = self.pawn_hash;
 
         // Старая ep-клетка выпадает из хэша (если была)
         if let Some(ep) = self.en_passant_square {
@@ -213,6 +225,9 @@ impl Board {
         self.occupied[us] &= !from_bb;
         self.all_occupied &= !from_bb;
         hash ^= keys.piece_key(us, mv.piece as usize, mv.from as usize);
+        if mv.piece == Piece::Pawn {
+            pawn_hash ^= keys.piece_key(us, mv.piece as usize, mv.from as usize);
+        }
 
         // Взятие (включая en passant)
         if let Some(captured) = mv.captured {
@@ -226,6 +241,9 @@ impl Board {
             self.occupied[them] &= !cap_bb;
             self.all_occupied &= !cap_bb;
             hash ^= keys.piece_key(them, captured as usize, cap_sq as usize);
+            if captured == Piece::Pawn {
+                pawn_hash ^= keys.piece_key(them, Piece::Pawn as usize, cap_sq as usize);
+            }
             self.halfmove_clock = 0;
         }
 
@@ -235,6 +253,11 @@ impl Board {
         self.occupied[us] |= to_bb;
         self.all_occupied |= to_bb;
         hash ^= keys.piece_key(us, final_piece as usize, mv.to as usize);
+        // Пешка дошла до последней горизонтали и превратилась — пешкой быть
+        // перестала: в пешечном хэше остаётся только её уход с `from`.
+        if mv.piece == Piece::Pawn && mv.promotion.is_none() {
+            pawn_hash ^= keys.piece_key(us, Piece::Pawn as usize, mv.to as usize);
+        }
 
         // Рокировка: двигаем ладью
         if mv.is_castle {
@@ -293,6 +316,7 @@ impl Board {
 
         hash ^= keys.side_key();
         self.hash = hash;
+        self.pawn_hash = pawn_hash;
     }
 
     fn pawn_attacks_bb(sq: usize, color: Color) -> Bitboard {
@@ -511,6 +535,41 @@ mod tests {
                     board.hash,
                     Zobrist::hash(&board),
                     "hash mismatch after {:?} in {}",
+                    mv,
+                    fen
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn incremental_pawn_hash_matches_recompute() {
+        // v1.2.0: пешечный хэш тоже обязан совпадать с полным пересчётом
+        // после каждого хода (включая взятия пешек, en passant и превращения).
+        let gen = MoveGenerator::get();
+        let starts = [
+            "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
+            "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1",
+            "r3k2r/Pppp1ppp/1b3nbN/nP6/BBP1P3/q4N2/Pp1P2PP/R2Q1RK1 w kq - 0 1",
+            "rnbq1k1r/pp1Pbppp/2p5/8/2B5/8/PPP1NnPP/RNBQK2R w KQ - 1 8",
+        ];
+        let mut rng = 0x0FED_CBA9_8765_4321u64;
+        for fen in starts {
+            let mut board = Board::from_fen(fen);
+            for _ in 0..160 {
+                let moves = gen.generate_moves(&board);
+                if moves.is_empty() {
+                    break;
+                }
+                rng ^= rng << 13;
+                rng ^= rng >> 7;
+                rng ^= rng << 17;
+                let mv = moves[(rng as usize) % moves.len()];
+                board.make_move(mv);
+                assert_eq!(
+                    board.pawn_hash,
+                    Zobrist::pawn_hash(&board),
+                    "pawn hash mismatch after {:?} in {}",
                     mv,
                     fen
                 );

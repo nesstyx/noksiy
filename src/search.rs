@@ -104,7 +104,9 @@ pub struct Search {
     tt: TranspositionTable,
     killer_moves: [[Option<Move>; 2]; MAX_DEPTH as usize],
     counter_moves: [[[Option<Move>; 64]; 6]; 2], // [цвет][фигура prev][to prev] -> контрход
-    history_table: [[i32; 64]; 64], // [from][to]
+    // v1.2.0: история раздельно по цветам ([цвет][from][to]) — ходы белых
+    // и чёрных больше не «шумят» друг другу в общей таблице
+    history_table: [[[i32; 64]; 64]; 2], // [цвет][from][to]
     // v1.1.0: continuation history
     //   1-ply: [фигура+цвет предыдущего хода][to текущего хода]
     //   2-ply: [фигура+цвет хода 2 пли назад][to того хода][to текущего хода]
@@ -134,7 +136,7 @@ impl Search {
             tt: TranspositionTable::new_default(),
             killer_moves: [[None; 2]; MAX_DEPTH as usize],
             counter_moves: [[[None; 64]; 6]; 2],
-            history_table: [[0; 64]; 64],
+            history_table: [[[0; 64]; 64]; 2],
             cont_hist_1: [[0; 64]; 12],
             cont_hist_2: [[[0; 64]; 64]; 12],
             lmr_table,
@@ -175,9 +177,11 @@ impl Search {
 
         // Киллеры устаревают между ходами, историю старим (делим пополам)
         self.killer_moves = [[None; 2]; MAX_DEPTH as usize];
-        for row in self.history_table.iter_mut() {
-            for h in row.iter_mut() {
-                *h /= 2;
+        for plane in self.history_table.iter_mut() {
+            for row in plane.iter_mut() {
+                for h in row.iter_mut() {
+                    *h /= 2;
+                }
             }
         }
         // v1.1.0: continuation-таблицы тоже старим каждый ход
@@ -336,7 +340,7 @@ impl Search {
                 s -= 900_000;
             }
             if m.captured.is_none() {
-                s -= self.history_table[m.from as usize][m.to as usize];
+                s -= self.history_table[board.side_to_move as usize][m.from as usize][m.to as usize];
             }
             s
         });
@@ -477,8 +481,12 @@ impl Search {
         let tt_move = tte.and_then(|d| d.best_move);
 
         // Internal Iterative Reduction: в узле нет хода из TT — нет и хорошего
-        // кандидата для сортировки, урезаем глубину, чтобы не строить дерево вслепую
-        if tt_move.is_none() && excluded.is_none() && depth >= 4 {
+        // кандидата для сортировки, урезаем глубину, чтобы не строить дерево вслепую.
+        // v1.2.0: условие по ГЛУБИНЕ записи, а не просто по наличию хода:
+        // qsearch теперь пишет в TT записи depth 0, и неглубокая запись не
+        // должна отменять редукцию (ход из неё малоинформативен для сортировки).
+        let tt_deep_enough = tte.map_or(false, |d| d.depth as i32 + 3 >= depth as i32);
+        if !tt_deep_enough && excluded.is_none() && depth >= 4 {
             depth -= 1;
         }
 
@@ -664,7 +672,7 @@ impl Search {
             None
         };
 
-        let mut ordered_moves = self.order_moves(moves, tt_move, ply, counter, ch1, ch2);
+        let mut ordered_moves = self.order_moves(moves, tt_move, ply, counter, ch1, ch2, us);
 
         // Исключённый ход (singular-тест) в этом узле не ищем вовсе
         if let Some(ex) = excluded {
@@ -673,6 +681,8 @@ impl Search {
 
         let mut best_move = None;
         let original_alpha = alpha;
+        // v1.2.0: fail-soft — отслеживаем реальный лучший счёт, а не только alpha
+        let mut best_score: i32 = -INFINITY;
         let mut quiet_count: usize = 0;
         // Тихие ходы, уже проверенные в этом узле: при отсечении более поздним
         // тихим ходом им начисляется malus в таблицы истории
@@ -775,7 +785,7 @@ impl Search {
                         r -= 1;
                     }
                     // v1.1.0: суммарная история (butterfly + continuation 1-ply/2-ply)
-                    let mut combined = self.history_table[mv.from as usize][mv.to as usize];
+                    let mut combined = self.history_table[us][mv.from as usize][mv.to as usize];
                     if let Some((pc, _pt)) = ch1 {
                         combined += self.cont_hist_1[pc][mv.to as usize];
                     }
@@ -840,7 +850,9 @@ impl Search {
             }
 
             if score >= beta {
-                // Beta cutoff
+                // Beta cutoff (v1.2.0: fail-soft — возвращаем и пишем в TT
+                // реальный счёт, а не границу beta: больше информации для
+                // последующих отсечений и сортировки)
                 if mv.captured.is_none() {
                     self.store_killer_move(*mv, ply);
 
@@ -852,12 +864,14 @@ impl Search {
                     // i32 вместо u8: (depth * depth) в u8 переполняется при depth >= 16
                     let bonus = (depth as i32) * (depth as i32) + depth as i32;
                     {
-                        let h = &mut self.history_table[mv.from as usize][mv.to as usize];
+                        let h = &mut self.history_table[us][mv.from as usize][mv.to as usize];
                         *h += bonus;
                         if *h > HISTORY_LIMIT {
-                            for row in self.history_table.iter_mut() {
-                                for v in row.iter_mut() {
-                                    *v /= 2;
+                            for plane in self.history_table.iter_mut() {
+                                for row in plane.iter_mut() {
+                                    for v in row.iter_mut() {
+                                        *v /= 2;
+                                    }
                                 }
                             }
                         }
@@ -881,7 +895,7 @@ impl Search {
                             if q.from == mv.from && q.to == mv.to {
                                 continue;
                             }
-                            let h = &mut self.history_table[q.from as usize][q.to as usize];
+                            let h = &mut self.history_table[us][q.from as usize][q.to as usize];
                             *h -= bonus;
                             if *h < -HISTORY_LIMIT {
                                 *h = -HISTORY_LIMIT;
@@ -905,13 +919,19 @@ impl Search {
                 self.pv_table[ply as usize][ply as usize] = Some(*mv);
                 self.pv_length[ply as usize] = ply as usize + 1;
 
-                self.tt.store(hash, depth, Self::score_to_tt(beta, ply), NodeType::LowerBound, Some(*mv));
-                return beta;
+                self.tt.store(hash, depth, Self::score_to_tt(score, ply), NodeType::LowerBound, Some(*mv));
+                return score;
+            }
+
+            // v1.2.0: fail-soft — лучший ход отслеживаем по счёту, даже если
+            // он ещё не поднял alpha (полезная информация для TT и сортировки)
+            if score > best_score {
+                best_score = score;
+                best_move = Some(*mv);
             }
 
             if score > alpha {
                 alpha = score;
-                best_move = Some(*mv);
 
                 // Update PV
                 self.pv_table[ply as usize][ply as usize] = Some(*mv);
@@ -922,18 +942,30 @@ impl Search {
             }
         }
 
+        // v1.2.0: защита для singular-поиска — если все ходы, кроме
+        // исключённого, отсутствовали в списке, лучшего счёта нет вовсе:
+        // позиция без этого хода — мат или пат (для теста единственности
+        // это корректный ответ «ход действительно единственный»)
+        if best_score == -INFINITY {
+            return if in_check {
+                -MATE_SCORE + ply as i32
+            } else {
+                0
+            };
+        }
+
         // Store in transposition table (при singular-тесте с excluded ходом
         // запись не делаем — счёт узла неполный)
         if excluded.is_none() {
-            let node_type = if alpha > original_alpha {
+            let node_type = if best_score > original_alpha {
                 NodeType::Exact
             } else {
                 NodeType::UpperBound
             };
-            self.tt.store(hash, depth, Self::score_to_tt(alpha, ply), node_type, best_move);
+            self.tt.store(hash, depth, Self::score_to_tt(best_score, ply), node_type, best_move);
         }
 
-        alpha
+        best_score
     }
 
     fn quiescence(&mut self, board: &Board, mut alpha: i32, beta: i32, ply: u8, info: &mut SearchInfo) -> i32 {
@@ -948,20 +980,40 @@ impl Search {
         }
 
         let in_check = board.in_check();
+        let hash = board.hash;
+
+        // v1.2.0: TT probe в qsearch — листовые узлы составляют большинство
+        // узлов дерева, а повторные позиции в них встречаются постоянно.
+        // Отсечение по TT экономит и оценку, и генерацию взятий; ход из TT
+        // заодно идёт первым в сортировке.
+        let tte = self.tt.probe_full(hash);
+        if let Some(d) = tte {
+            let score = Self::score_from_tt(d.score, ply);
+            match d.node_type {
+                NodeType::Exact => return score,
+                NodeType::LowerBound if score >= beta => return score,
+                NodeType::UpperBound if score <= alpha => return score,
+                _ => {}
+            }
+        }
+        let tt_move = tte.and_then(|d| d.best_move);
+
+        let mut best_score = -INFINITY;
         let mut stand_pat = -INFINITY;
 
         // Под шахом «стоять» нельзя — надо рассматривать все уклонения
         if !in_check {
             stand_pat = Evaluator::evaluate(board);
+            best_score = stand_pat;
 
             if stand_pat >= beta {
-                return beta;
+                return stand_pat; // v1.2.0: fail-soft — реальный счёт
             }
 
             // Delta pruning - if even capturing queen can't raise alpha
             const QUEEN_VALUE: i32 = 900;
             if stand_pat < alpha - QUEEN_VALUE {
-                return alpha;
+                return stand_pat; // v1.2.0: fail-soft — реальный счёт
             }
 
             if alpha < stand_pat {
@@ -982,9 +1034,16 @@ impl Search {
             return -MATE_SCORE + ply as i32;
         }
 
-        // MVV-LVA ordering
+        let original_alpha = alpha;
+
+        // MVV-LVA ordering (+ TT-ход первым, v1.2.0)
         let mut captures = captures;
-        captures.sort_by_key(|mv| {
+        captures.sort_by_cached_key(|mv| {
+            if let Some(tm) = tt_move {
+                if tm.from == mv.from && tm.to == mv.to && tm.promotion == mv.promotion {
+                    return -10_000_000;
+                }
+            }
             let victim_value = mv.captured.map(Self::piece_value).unwrap_or(0);
             let attacker_value = Self::piece_value(mv.piece);
             let promo = if mv.promotion.is_some() { 800 } else { 0 };
@@ -1015,8 +1074,16 @@ impl Search {
                 return 0;
             }
 
+            // v1.2.0: fail-soft — отслеживаем лучший реальный счёт
+            if score > best_score {
+                best_score = score;
+            }
+
             if score >= beta {
-                return beta;
+                // v1.2.0: fail-soft + запись результата qsearch в TT (depth 0):
+                // при следующем визите позиции отсечение сработает сразу
+                self.tt.store(hash, 0, Self::score_to_tt(score, ply), NodeType::LowerBound, Some(mv));
+                return score;
             }
 
             if score > alpha {
@@ -1024,7 +1091,17 @@ impl Search {
             }
         }
 
-        alpha
+        // v1.2.0: сохраняем и неудачный итог (все взятия хуже alpha) —
+        // UpperBound/Exact с реальным счётом. Под шахом best_score
+        // гарантированно заполнен (уклонения не срезаются).
+        let node_type = if best_score > original_alpha {
+            NodeType::Exact
+        } else {
+            NodeType::UpperBound
+        };
+        self.tt.store(hash, 0, Self::score_to_tt(best_score, ply), node_type, None);
+
+        best_score
     }
 
     /// Даёт ли ход шах БЕЗ применения хода. Дешёвые magic-лукапы вместо
@@ -1137,13 +1214,19 @@ impl Search {
         counter: Option<Move>,
         ch1: Option<(usize, usize)>,
         ch2: Option<(usize, usize)>,
+        us: usize,
     ) -> Vec<Move> {
         // Ход из TT передаётся снаружи: он уже прочитан для IIR, не читаем дважды.
         // Контрход тоже приходит снаружи — вычислен вызывающей стороной.
         moves.sort_by_cached_key(|mv| {
             // Приоритеты: TT > взятия (MVV-LVA) > превращения > киллеры > история
+            // v1.2.0: TT-ход сверяем и по превращению — два разных превращения
+            // на одном поле больше не получают оба бонус TT-хода
             if let Some(tt_mv) = tt_move {
-                if tt_mv.from == mv.from && tt_mv.to == mv.to {
+                if tt_mv.from == mv.from
+                    && tt_mv.to == mv.to
+                    && tt_mv.promotion == mv.promotion
+                {
                     return -10_000_000;
                 }
             }
@@ -1178,7 +1261,8 @@ impl Search {
                 }
 
                 // v1.1.0: butterfly-история + continuation history (1-ply и 2-ply)
-                let mut hist = self.history_table[mv.from as usize][mv.to as usize].min(HISTORY_LIMIT);
+                // v1.2.0: butterfly-часть — своя таблица на цвет
+                let mut hist = self.history_table[us][mv.from as usize][mv.to as usize].min(HISTORY_LIMIT);
                 if let Some((pc, _pt)) = ch1 {
                     hist += self.cont_hist_1[pc][mv.to as usize];
                 }
@@ -1264,7 +1348,7 @@ impl Search {
         self.tt.clear();
         self.killer_moves = [[None; 2]; MAX_DEPTH as usize];
         self.counter_moves = [[[None; 64]; 6]; 2];
-        self.history_table = [[0; 64]; 64];
+        self.history_table = [[[0; 64]; 64]; 2];
         self.cont_hist_1 = [[0; 64]; 12];
         self.cont_hist_2 = [[[0; 64]; 64]; 12];
     }
