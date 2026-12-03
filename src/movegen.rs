@@ -1,4 +1,4 @@
-use crate::board::{Board, Bitboard, Piece, Color, Move};
+use crate::board::{Board, Bitboard, Piece, Color, Move, MoveList};
 use crate::magic::MagicBitboards;
 use std::sync::OnceLock;
 
@@ -191,17 +191,17 @@ impl MoveGenerator {
     }
 
     /// Полный набор легальных ходов.
-    pub fn generate_moves(&self, board: &Board) -> Vec<Move> {
-        self.generate_legal(board, false)
+    pub fn generate_moves(&self, board: &Board, moves: &mut MoveList) {
+        self.generate_legal(board, false, moves);
     }
 
     /// Легальные взятия и превращения в ферзя (для quiescence).
     /// Если сторона под шахом — все легальные уклонения.
-    pub fn generate_captures(&self, board: &Board) -> Vec<Move> {
-        self.generate_legal(board, true)
+    pub fn generate_captures(&self, board: &Board, moves: &mut MoveList) {
+        self.generate_legal(board, true, moves);
     }
 
-    fn generate_legal(&self, board: &Board, mut captures_only: bool) -> Vec<Move> {
+    fn generate_legal(&self, board: &Board, mut captures_only: bool, moves: &mut MoveList) {
         let us = board.side_to_move;
         let them = us.opposite();
         let ui = us as usize;
@@ -211,14 +211,18 @@ impl MoveGenerator {
 
         // Позиция без короля (некорректный FEN) — старый медленный путь как fallback.
         if king_bb == 0 {
-            let mut moves = self.generate_pseudo_legal(board);
-            moves.retain(|&mv| {
+            let mut pseudo = MoveList::new();
+            self.generate_pseudo_legal(board, &mut pseudo);
+            for i in 0..pseudo.len() {
+                let mv = pseudo.moves[i];
                 let mut b = *board;
                 b.make_move(mv);
                 let k = b.pieces[ui][Piece::King as usize];
-                k == 0 || !b.is_square_attacked(k.trailing_zeros() as u8, them)
-            });
-            return moves;
+                if k == 0 || !b.is_square_attacked(k.trailing_zeros() as u8, them) {
+                    moves.push(mv);
+                }
+            }
+            return;
         }
 
         let ksq = king_bb.trailing_zeros() as usize;
@@ -263,8 +267,6 @@ impl MoveGenerator {
                 pin_line[psq] = between | (1u64 << ssq);
             }
         }
-
-        let mut moves: Vec<Move> = Vec::with_capacity(48);
 
         // --- Ходы короля ---
         // Опасные поля считаем с удалённым королём: уходя по линии шахующей
@@ -360,7 +362,7 @@ impl MoveGenerator {
                 if captures_only {
                     targets &= their;
                 }
-                self.add_moves_from_bitboard(from, targets, Piece::Knight, board, &mut moves);
+                self.add_moves_from_bitboard(from, targets, Piece::Knight, board, moves);
             }
 
             // Слоны (Magic Bitboards)
@@ -376,7 +378,7 @@ impl MoveGenerator {
                 if captures_only {
                     targets &= their;
                 }
-                self.add_moves_from_bitboard(from, targets, Piece::Bishop, board, &mut moves);
+                self.add_moves_from_bitboard(from, targets, Piece::Bishop, board, moves);
             }
 
             // Ладьи (Magic Bitboards)
@@ -392,7 +394,7 @@ impl MoveGenerator {
                 if captures_only {
                     targets &= their;
                 }
-                self.add_moves_from_bitboard(from, targets, Piece::Rook, board, &mut moves);
+                self.add_moves_from_bitboard(from, targets, Piece::Rook, board, moves);
             }
 
             // Ферзи (Magic Bitboards)
@@ -411,22 +413,20 @@ impl MoveGenerator {
                 if captures_only {
                     targets &= their;
                 }
-                self.add_moves_from_bitboard(from, targets, Piece::Queen, board, &mut moves);
+                self.add_moves_from_bitboard(from, targets, Piece::Queen, board, moves);
             }
 
             // Пешки
-            self.generate_pawn_moves(board, captures_only, check_mask, &pin_line, ui, ti, &mut moves);
+            self.generate_pawn_moves(board, captures_only, check_mask, &pin_line, ui, ti, moves);
 
             // Рокировка (тихий ход; generate_castling сама проверяет шах/атаки полей)
             if !captures_only {
-                self.generate_castling(board, &mut moves);
+                self.generate_castling(board, moves);
             }
         }
-
-        moves
     }
 
-    fn generate_castling(&self, board: &Board, moves: &mut Vec<Move>) {
+    fn generate_castling(&self, board: &Board, moves: &mut MoveList) {
         let us = board.side_to_move;
         let them = us.opposite();
         let ui = us as usize;
@@ -476,8 +476,7 @@ impl MoveGenerator {
     }
 
     /// Псевдолегальные ходы — остался только как fallback для позиций без короля.
-    fn generate_pseudo_legal(&self, board: &Board) -> Vec<Move> {
-        let mut moves = Vec::with_capacity(128);
+    fn generate_pseudo_legal(&self, board: &Board, moves: &mut MoveList) {
         let color = board.side_to_move;
         let color_idx = color as usize;
         let opp_color_idx = color.opposite() as usize;
@@ -485,7 +484,7 @@ impl MoveGenerator {
         let empty_pins = [0u64; 64];
 
         // Generate pawn moves
-        self.generate_pawn_moves(board, false, !0u64, &empty_pins, color_idx, opp_color_idx, &mut moves);
+        self.generate_pawn_moves(board, false, !0u64, &empty_pins, color_idx, opp_color_idx, moves);
 
         // Generate knight moves
         let mut knights = board.pieces[color_idx][Piece::Knight as usize];
@@ -494,7 +493,7 @@ impl MoveGenerator {
             knights &= knights - 1;
 
             let attacks = self.knight_attacks[from as usize] & !board.occupied[color_idx];
-            self.add_moves_from_bitboard(from, attacks, Piece::Knight, board, &mut moves);
+            self.add_moves_from_bitboard(from, attacks, Piece::Knight, board, moves);
         }
 
         // Generate bishop moves (using Magic Bitboards)
@@ -506,7 +505,7 @@ impl MoveGenerator {
             let attacks = magic.get_bishop_attacks(from as usize, board.all_occupied)
                 & !board.occupied[color_idx];
 
-            self.add_moves_from_bitboard(from, attacks, Piece::Bishop, board, &mut moves);
+            self.add_moves_from_bitboard(from, attacks, Piece::Bishop, board, moves);
         }
 
         // Generate rook moves (using Magic Bitboards)
@@ -518,7 +517,7 @@ impl MoveGenerator {
             let attacks = magic.get_rook_attacks(from as usize, board.all_occupied)
                 & !board.occupied[color_idx];
 
-            self.add_moves_from_bitboard(from, attacks, Piece::Rook, board, &mut moves);
+            self.add_moves_from_bitboard(from, attacks, Piece::Rook, board, moves);
         }
 
         // Generate queen moves (using Magic Bitboards)
@@ -530,7 +529,7 @@ impl MoveGenerator {
             let attacks = magic.get_queen_attacks(from as usize, board.all_occupied)
                 & !board.occupied[color_idx];
 
-            self.add_moves_from_bitboard(from, attacks, Piece::Queen, board, &mut moves);
+            self.add_moves_from_bitboard(from, attacks, Piece::Queen, board, moves);
         }
 
         // Generate king moves
@@ -538,18 +537,15 @@ impl MoveGenerator {
         if kings != 0 {
             let from = kings.trailing_zeros() as u8;
             let attacks = self.king_attacks[from as usize] & !board.occupied[color_idx];
-            self.add_moves_from_bitboard(from, attacks, Piece::King, board, &mut moves);
+            self.add_moves_from_bitboard(from, attacks, Piece::King, board, moves);
         }
 
-        self.generate_castling(board, &mut moves);
-
-        moves
+        self.generate_castling(board, moves);
     }
 
     /// Пешки с масками легальности: `check_mask` ограничивает поля при шахе,
     /// `pin_line[sq]` — линию связки (0 = не связан). Взятия на проходе
     /// валидируются make_move (редкий случай, покрывает все крайние случаи).
-    #[allow(clippy::too_many_arguments)]
     fn generate_pawn_moves(
         &self,
         board: &Board,
@@ -558,7 +554,7 @@ impl MoveGenerator {
         pin_line: &[u64; 64],
         ui: usize,
         ti: usize,
-        moves: &mut Vec<Move>,
+        moves: &mut MoveList,
     ) {
         let color = board.side_to_move;
         let direction: i32 = if color == Color::White { 8 } else { -8 };
@@ -704,7 +700,7 @@ impl MoveGenerator {
         }
     }
 
-    fn add_moves_from_bitboard(&self, from: u8, mut targets: Bitboard, piece: Piece, board: &Board, moves: &mut Vec<Move>) {
+    fn add_moves_from_bitboard(&self, from: u8, mut targets: Bitboard, piece: Piece, board: &Board, moves: &mut MoveList) {
         let opp_color_idx = board.side_to_move.opposite() as usize;
 
         while targets != 0 {

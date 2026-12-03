@@ -1,31 +1,135 @@
-use crate::board::Board;
+// UCI protocol implementation.
+//
+// v1.3.1: архитектура переработана для устранения переполнения стека на
+// Windows (дефолтный стек главного потока там всего 1 МБ, а рекурсия поиска
+// с крупными локальными структурами в неё не помещается):
+//   * main() запускает UCI-цикл в отдельном потоке со стеком 64 МБ;
+//   * поиск исполняется в ПОСТОЯННОМ рабочем потоке со стеком 256 МБ —
+//     там же живёт вся структура Search (таблицы истории/PV/LMR);
+//   * обмен через каналы (mpsc), без мьютексов и блокировок в горячем пути;
+//   * команда "stop" теперь реально прерывает поиск (AtomicBool, проверяется
+//     раз в 2048 узлов), как требует спецификация UCI.
+//
+// Формат вывода протокола не изменился.
+
+use crate::board::{Board, Move};
 use crate::search::Search;
 use std::io::{self, BufRead};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
+use std::sync::Arc;
 use std::time::Duration;
+
+/// Стек рабочего потока поиска: рекурсия search/qsearch (глубина до 64 пли
+/// с шаховыми продлениями) с крупными локальными буферами MoveList,
+/// плюс сама структура Search (~300 КБ таблиц). 256 МБ резерва гарантируют
+/// отсутствие переполнения при любой глубине; память выделяется лениво.
+const SEARCH_STACK_BYTES: usize = 256 * 1024 * 1024;
+
+/// Запрос рабочему потоку поиска.
+pub enum SearchRequest {
+    Go {
+        board: Board,
+        depth: u8,
+        time_limit: Option<Duration>,
+        history: Vec<u64>,
+        stop: Arc<AtomicBool>,
+    },
+    SetHash(usize),
+    Clear,
+}
+
+/// Ответ рабочего потока.
+pub enum SearchReply {
+    BestMove(Option<Move>),
+    Done,
+}
+
+/// Запуск постоянного потока поиска с увеличенным стеком.
+fn spawn_search_worker() -> (Sender<SearchRequest>, Receiver<SearchReply>) {
+    let (req_tx, req_rx) = channel::<SearchRequest>();
+    let (rep_tx, rep_rx) = channel::<SearchReply>();
+
+    let _handle = std::thread::Builder::new()
+        .name("noksiy-search".to_string())
+        .stack_size(SEARCH_STACK_BYTES)
+        .spawn(move || {
+            let mut search = Search::new();
+            while let Ok(req) = req_rx.recv() {
+                match req {
+                    SearchRequest::Go {
+                        board,
+                        depth,
+                        time_limit,
+                        history,
+                        stop,
+                    } => {
+                        let best =
+                            search.find_best_move(&board, depth, time_limit, &history, Some(stop));
+                        let _ = rep_tx.send(SearchReply::BestMove(best));
+                    }
+                    SearchRequest::SetHash(mb) => {
+                        search.set_hash_size(mb);
+                        let _ = rep_tx.send(SearchReply::Done);
+                    }
+                    SearchRequest::Clear => {
+                        search.clear_tt();
+                        let _ = rep_tx.send(SearchReply::Done);
+                    }
+                }
+            }
+        })
+        .expect("не удалось запустить поток поиска");
+
+    (req_tx, rep_rx)
+}
 
 pub struct UciEngine {
     board: Board,
-    search: Search,
     /// Хэши всех позиций текущей партии (включая корень) — для детекции повторений
     history: Vec<u64>,
+    req_tx: Sender<SearchRequest>,
+    rep_rx: Receiver<SearchReply>,
+    /// Флаг завершения (команда quit, в том числе во время поиска)
+    quit: bool,
 }
 
 impl UciEngine {
     pub fn new() -> Self {
         let board = Board::new();
         let history = vec![board.hash];
+        let (req_tx, rep_rx) = spawn_search_worker();
         Self {
             board,
-            search: Search::new(),
             history,
+            req_tx,
+            rep_rx,
+            quit: false,
         }
     }
 
+    /// Точка входа: читает stdin в отдельном потоке-читателе и обрабатывает
+    /// команды. Отдельный читатель нужен, чтобы ловить "stop"/"quit" ВО ВРЕМЯ
+    /// поиска (синхронное чтение заблокировало бы их до конца перебора).
     pub fn run(&mut self) {
-        let stdin = io::stdin();
-        let mut lines = stdin.lock().lines();
+        let (line_tx, line_rx) = channel::<String>();
+        let _reader = std::thread::Builder::new()
+            .name("noksiy-stdin".to_string())
+            .spawn(move || {
+                let stdin = io::stdin();
+                for line in stdin.lock().lines() {
+                    match line {
+                        Ok(l) => {
+                            if line_tx.send(l).is_err() {
+                                break;
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
 
-        while let Some(Ok(line)) = lines.next() {
+        while let Ok(line) = line_rx.recv() {
             let line = line.trim();
             if line.is_empty() {
                 continue;
@@ -41,10 +145,9 @@ impl UciEngine {
                 "isready" => println!("readyok"),
                 "ucinewgame" => self.new_game(),
                 "position" => self.position(&parts[1..]),
-                "go" => self.go(&parts[1..]),
+                "go" => self.go(&parts[1..], &line_rx),
                 "setoption" => self.setoption(&parts[1..]),
-                // Поиск синхронный и ограничен лимитом времени, поэтому "stop"
-                // вне поиска валиден только как no-op (спека UCI шлёт его лишь во время go)
+                // Во время поиска "stop" перехватывается в go(); вне поиска — no-op
                 "stop" => {}
                 "quit" => break,
                 "d" | "display" => self.display(),
@@ -53,12 +156,41 @@ impl UciEngine {
                 "perft" => self.perft(&parts[1..]),
                 _ => {}
             }
+
+            if self.quit {
+                break;
+            }
+        }
+    }
+
+    /// Разбор одной команды (используется для команд, отложенных на время поиска).
+    fn process_line(&mut self, line: &str, line_rx: &Receiver<String>) {
+        let line = line.trim();
+        if line.is_empty() {
+            return;
+        }
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        if parts.is_empty() {
+            return;
+        }
+        match parts[0] {
+            "uci" => self.uci(),
+            "isready" => println!("readyok"),
+            "ucinewgame" => self.new_game(),
+            "position" => self.position(&parts[1..]),
+            "go" => self.go(&parts[1..], line_rx),
+            "setoption" => self.setoption(&parts[1..]),
+            "quit" => self.quit = true,
+            "d" | "display" => self.display(),
+            "clear" => self.clear_tt(),
+            "perft" => self.perft(&parts[1..]),
+            _ => {}
         }
     }
 
     fn uci(&self) {
-        println!("id name Noksiy 1.2.0");
-        println!("id author nesstyx & Claude (AI-generated)");
+        println!("id name Noksiy 1.3.1");
+        println!("id author nesstyx & Claude & GLM (AI-generated)");
         println!("option name Hash type spin default 128 min 1 max 1024");
         println!("option name Clear Hash type button");
         println!("uciok");
@@ -68,7 +200,19 @@ impl UciEngine {
         self.board = Board::new();
         self.history.clear();
         self.history.push(self.board.hash);
-        self.search.clear_tt();
+        let _ = self.req_tx.send(SearchRequest::Clear);
+        self.wait_done();
+    }
+
+    /// Ждёт ответа Done от рабочего потока (у конфигурационных запросов).
+    fn wait_done(&self) {
+        loop {
+            match self.rep_rx.recv() {
+                Ok(SearchReply::Done) => return,
+                Ok(_) => continue, // неожиданный BestMove — пропустить
+                Err(_) => return,  // поток поиска недоступен — не блокируемся
+            }
+        }
     }
 
     /// setoption name <имя> [value <значение>]
@@ -95,19 +239,22 @@ impl UciEngine {
             "Hash" => {
                 if let Ok(mb) = value.trim().parse::<usize>() {
                     let mb = mb.clamp(1, 1024);
-                    self.search.set_hash_size(mb);
+                    let _ = self.req_tx.send(SearchRequest::SetHash(mb));
+                    self.wait_done();
                     println!("info string Hash set to {} MB", mb);
                 }
             }
             "Clear Hash" => {
-                self.search.clear_tt();
+                let _ = self.req_tx.send(SearchRequest::Clear);
+                self.wait_done();
             }
             _ => {}
         }
     }
 
     fn clear_tt(&mut self) {
-        self.search.clear_tt();
+        let _ = self.req_tx.send(SearchRequest::Clear);
+        self.wait_done();
         println!("info string Transposition table cleared");
     }
 
@@ -124,9 +271,11 @@ impl UciEngine {
         let gen = crate::movegen::MoveGenerator::get();
         let start = std::time::Instant::now();
         let mut total = 0u64;
-        for mv in gen.generate_moves(&self.board) {
+        let mut root_moves = crate::board::MoveList::new();
+        gen.generate_moves(&self.board, &mut root_moves);
+        for mv in root_moves.iter() {
             let mut b = self.board;
-            b.make_move(mv);
+            b.make_move(*mv);
             let nodes = Self::perft_recurse(&b, gen, depth - 1);
             let mut label = format!(
                 "{}{}",
@@ -155,9 +304,11 @@ impl UciEngine {
             return 1;
         }
         let mut nodes = 0u64;
-        for mv in gen.generate_moves(board) {
+        let mut list = crate::board::MoveList::new();
+        gen.generate_moves(board, &mut list);
+        for i in 0..list.len() {
             let mut b = *board;
-            b.make_move(mv);
+            b.make_move(list.moves[i]);
             nodes += Self::perft_recurse(&b, gen, depth - 1);
         }
         nodes
@@ -207,10 +358,11 @@ impl UciEngine {
         let movegen = crate::movegen::MoveGenerator::get();
 
         for move_str in move_strs {
-            let legal_moves = movegen.generate_moves(&self.board);
+            let mut legal = crate::board::MoveList::new();
+            movegen.generate_moves(&self.board, &mut legal);
 
             // Parse move in UCI format (e2e4, e7e8q, etc.)
-            if let Some(mv) = self.parse_uci_move(move_str, &legal_moves) {
+            if let Some(mv) = self.parse_uci_move(move_str, &legal) {
                 self.board.make_move(mv);
                 // Запоминаем позицию для детекции повторений
                 self.history.push(self.board.hash);
@@ -218,7 +370,11 @@ impl UciEngine {
         }
     }
 
-    fn parse_uci_move(&self, move_str: &str, legal_moves: &[crate::board::Move]) -> Option<crate::board::Move> {
+    fn parse_uci_move(
+        &self,
+        move_str: &str,
+        legal_moves: &crate::board::MoveList,
+    ) -> Option<crate::board::Move> {
         if move_str.len() < 4 {
             return None;
         }
@@ -227,7 +383,8 @@ impl UciEngine {
         let to = Self::algebraic_to_square(&move_str[2..4])?;
 
         // Find corresponding legal move
-        for &mv in legal_moves {
+        for i in 0..legal_moves.len() {
+            let mv = legal_moves.moves[i];
             if mv.from == from && mv.to == to {
                 // Check promotion if specified
                 if move_str.len() > 4 {
@@ -268,7 +425,10 @@ impl UciEngine {
         }
     }
 
-    fn go(&mut self, args: &[&str]) {
+    /// Запуск поиска. Пока перебор идёт в рабочем потоке, читаем входные
+    /// строки: "stop"/"quit" отрабатываем немедленно (v1.3.1), остальные
+    /// команды копим и обрабатываем после bestmove.
+    fn go(&mut self, args: &[&str], line_rx: &Receiver<String>) {
         let mut depth: u8 = 64;
         let mut time_limit = None;
         let (mut wtime, mut btime, mut winc, mut binc) = (None, None, 0u64, 0u64);
@@ -327,10 +487,63 @@ impl UciEngine {
             }
         }
 
-        if let Some(best_move) = self.search.find_best_move(&self.board, depth.min(63), time_limit, &self.history) {
-            println!("bestmove {}", self.format_move(&best_move));
-        } else {
-            println!("bestmove 0000");
+        let stop = Arc::new(AtomicBool::new(false));
+        let _ = self.req_tx.send(SearchRequest::Go {
+            board: self.board,
+            depth: depth.min(63),
+            time_limit,
+            history: self.history.clone(),
+            stop: stop.clone(),
+        });
+
+        // Ждём ответ поиска, попутно обрабатывая входные строки
+        let mut pending: Vec<String> = Vec::new();
+        let mut reply: Option<SearchReply> = None;
+        loop {
+            match self.rep_rx.recv_timeout(Duration::from_millis(2)) {
+                Ok(r) => {
+                    reply = Some(r);
+                    break;
+                }
+                Err(RecvTimeoutError::Timeout) => {
+                    while let Ok(line) = line_rx.try_recv() {
+                        let t = line.trim();
+                        if t == "stop" {
+                            stop.store(true, Ordering::Relaxed);
+                        } else if t == "quit" {
+                            stop.store(true, Ordering::Relaxed);
+                            self.quit = true;
+                        } else if !t.is_empty() {
+                            pending.push(line);
+                        }
+                    }
+                    if self.quit {
+                        // Отправитель уже прислал quit: поиск вот-вот завершится
+                        // по флагу — дожидаемся ответа штатно, но не тянем время
+                        if let Ok(r) = self.rep_rx.recv_timeout(Duration::from_secs(5)) {
+                            reply = Some(r);
+                        }
+                        break;
+                    }
+                }
+                Err(RecvTimeoutError::Disconnected) => {
+                    // Поток поиска упал/закрыт — отдаём безопасный ответ
+                    break;
+                }
+            }
+        }
+
+        match reply {
+            Some(SearchReply::BestMove(Some(mv))) => println!("bestmove {}", self.format_move(&mv)),
+            _ => println!("bestmove 0000"),
+        }
+
+        // Отложенные на время поиска команды — после bestmove
+        for line in pending.drain(..) {
+            self.process_line(&line, line_rx);
+            if self.quit {
+                break;
+            }
         }
     }
 

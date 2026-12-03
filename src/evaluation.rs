@@ -18,7 +18,7 @@
 // Ориентация таблиц: первая строка = 8-я горизонталь (индекс 0 = a8),
 // для белых берётся индекс square ^ 56, для чёрных — square как есть.
 
-use crate::board::{Board, Piece, Color};
+use crate::board::{Board, Piece, Color, Bitboard};
 use crate::magic::MagicBitboards;
 use crate::movegen::MoveGenerator;
 
@@ -35,10 +35,13 @@ struct PawnCacheEntry {
     hash: u64,
     mg: [i32; 2], // вклад в MG для белых/чёрных
     eg: [i32; 2], // вклад в EG для белых/чёрных
+    // v1.3.1: битборды проходных пешек (для терма сопровождения королём,
+    // который зависит от позиции королей и потому не кэшируется здесь)
+    passed: [Bitboard; 2],
 }
 
 impl PawnCacheEntry {
-    const EMPTY: PawnCacheEntry = PawnCacheEntry { hash: 0, mg: [0; 2], eg: [0; 2] };
+    const EMPTY: PawnCacheEntry = PawnCacheEntry { hash: 0, mg: [0; 2], eg: [0; 2], passed: [0; 2] };
 }
 
 // --- v1.2.0: кэш полной оценки ---
@@ -250,6 +253,15 @@ const BACKWARD_EG: i32 = 12;
 const PASSED_PROTECTED_MG: i32 = 10;
 const PASSED_PROTECTED_EG: i32 = 20;
 
+// v1.3.1: пешечные острова — штраф за каждую лишнюю группу пешек на вертикалях
+const ISLAND_MG: i32 = 6;
+const ISLAND_EG: i32 = 9;
+
+// v1.3.1: сопровождение проходной пешки королём в эндшпиле
+// (свой король рядом — плюс, чужой рядом — минус)
+const KING_ESCORT_OWN_EG: i32 = 4;
+const KING_ESCORT_ENEMY_EG: i32 = 3;
+
 // Ладья за проходной пешкой (своей) и давление на чужую проходную
 const ROOK_BEHIND_OWN_MG: i32 = 8;
 const ROOK_BEHIND_OWN_EG: i32 = 16;
@@ -321,13 +333,15 @@ impl Evaluator {
         }
 
         // Пешечная структура (v1.2.0: через кэш по пешечному хэшу)
-        {
-            let (pmg, peg) = Self::pawn_structure_cached(board);
-            mg[0] += pmg[0];
-            eg[0] += peg[0];
-            mg[1] += pmg[1];
-            eg[1] += peg[1];
-        }
+        let (pmg, peg, passed_bb) = Self::pawn_structure_cached(board);
+        mg[0] += pmg[0];
+        eg[0] += peg[0];
+        mg[1] += pmg[1];
+        eg[1] += peg[1];
+
+        // v1.3.1: сопровождение проходных пешек королями — только EG
+        eg[0] += Self::king_escort(board, Color::White, passed_bb[0]);
+        eg[1] += Self::king_escort(board, Color::Black, passed_bb[1]);
 
         // Ладьи: вертикали и 7-я горизонталь
         for color in [Color::White, Color::Black] {
@@ -364,7 +378,11 @@ impl Evaluator {
         // Tapered interpolation
         let mg_score = mg[0] - mg[1];
         let eg_score = eg[0] - eg[1];
-        let score = (mg_score * phase + eg_score * (24 - phase)) / 24;
+        let mut score = (mg_score * phase + eg_score * (24 - phase)) / 24;
+
+        // v1.3.1: масштабирование оценки в мёртво-ничейных матерьялах —
+        // движок не должен «пытаться выиграть» заведомо ничью позицию
+        score = score * Self::eval_scale(board) / 100;
 
         // Возврат с точки зрения стороны, которая ходит (+ темп)
         let score = if board.side_to_move == Color::White {
@@ -386,13 +404,13 @@ impl Evaluator {
     /// v1.2.0: пешечная структура обеих сторон через кэш. Ключ — pawn-hash
     /// (пешки обоих цветов): проходность пешек одной стороны зависит от
     /// пешек другой, поэтому кэшируются оба вклада одним блоком.
-    fn pawn_structure_cached(board: &Board) -> ([i32; 2], [i32; 2]) {
+    fn pawn_structure_cached(board: &Board) -> ([i32; 2], [i32; 2], [Bitboard; 2]) {
         let idx = (board.pawn_hash as usize) & PAWN_CACHE_MASK;
         let hit = PAWN_CACHE.with(|cache| {
             let cache = cache.borrow();
             let e = &cache[idx];
             if e.hash == board.pawn_hash {
-                Some((e.mg, e.eg))
+                Some((e.mg, e.eg, e.passed))
             } else {
                 None
             }
@@ -403,7 +421,7 @@ impl Evaluator {
 
         let w = Self::pawn_structure(board, Color::White);
         let b = Self::pawn_structure(board, Color::Black);
-        let entry = ([w.0, b.0], [w.1, b.1]);
+        let entry = ([w.0, b.0], [w.1, b.1], [w.2, b.2]);
 
         PAWN_CACHE.with(|cache| {
             let mut cache = cache.borrow_mut();
@@ -411,15 +429,16 @@ impl Evaluator {
                 hash: board.pawn_hash,
                 mg: entry.0,
                 eg: entry.1,
+                passed: entry.2,
             };
         });
 
         entry
     }
 
-    /// Пешечная структура: сдвоенные, изолированные и проходные пешки.
-    /// Возвращает (вклад MG, вклад EG).
-    fn pawn_structure(board: &Board, color: Color) -> (i32, i32) {
+    /// Пешечная структура: сдвоенные, изолированные, острова и проходные пешки.
+    /// Возвращает (вклад MG, вклад EG, битборд проходных пешек).
+    fn pawn_structure(board: &Board, color: Color) -> (i32, i32, Bitboard) {
         let mut mg = 0i32;
         let mut eg = 0i32;
         let ci = color as usize;
@@ -452,8 +471,25 @@ impl Evaluator {
         mg += PHALANX_MG * pairs;
         eg += PHALANX_EG * pairs;
 
+        // v1.3.1: пешечные острова — группы пешек, разделённые пустыми вертикалями.
+        // Каждый остров сверх первого — штраф: разобщённая структура легко атакуется.
+        let mut islands = 0i32;
+        let mut prev_has_pawn = false;
+        for file in 0..8usize {
+            let has = pawns & (FILE_UNIT << file) != 0;
+            if has && !prev_has_pawn {
+                islands += 1;
+            }
+            prev_has_pawn = has;
+        }
+        if islands > 1 {
+            mg -= ISLAND_MG * (islands - 1);
+            eg -= ISLAND_EG * (islands - 1);
+        }
+
         // Проходные: перед пешкой на её и соседних вертикалях нет пешек соперника.
         // v1.1.0: + бонус за защищённую проходную; иначе — штраф за отсталую.
+        let mut passed_bb: Bitboard = 0;
         let mut pb = pawns;
         while pb != 0 {
             let square = pb.trailing_zeros();
@@ -476,6 +512,7 @@ impl Evaluator {
                 let rel_rank = (if color == Color::White { rank } else { 7 - rank }) as usize;
                 mg += PASSED_MG[rel_rank];
                 eg += PASSED_EG[rel_rank];
+                passed_bb |= 1u64 << square;
                 // v1.1.0: проходная, защищённая своей пешкой, — сильно опаснее
                 if Self::pawn_attacks_from(square as usize, color) & pawns != 0 {
                     mg += PASSED_PROTECTED_MG;
@@ -502,7 +539,72 @@ impl Evaluator {
             }
         }
 
-        (mg, eg)
+        (mg, eg, passed_bb)
+    }
+
+    /// v1.3.1: сопровождение проходных пешек королями в эндшпиле — свой король
+    /// должен идти рядом с проходной (поддерживать и прижимать), чужой — далеко.
+    /// Классический терм конвертации: заметно помогает доводить проходные до ферзя.
+    fn king_escort(board: &Board, color: Color, passed: Bitboard) -> i32 {
+        if passed == 0 {
+            return 0;
+        }
+        let ci = color as usize;
+        let own_king = board.pieces[ci][Piece::King as usize];
+        let enemy_king = board.pieces[1 - ci][Piece::King as usize];
+        if own_king == 0 || enemy_king == 0 {
+            return 0;
+        }
+        let oks = own_king.trailing_zeros() as usize;
+        let eks = enemy_king.trailing_zeros() as usize;
+        let (okr, okf) = (oks / 8, oks % 8);
+        let (ekr, ekf) = (eks / 8, eks % 8);
+
+        let mut bonus = 0i32;
+        let mut pb = passed;
+        while pb != 0 {
+            let sq = pb.trailing_zeros() as usize;
+            pb &= pb - 1;
+            let rank = sq / 8;
+            let rel_rank = if color == Color::White { rank } else { 7 - rank };
+            // Терм имеет смысл для пешек, вошедших в лаг соперника
+            if rel_rank < 3 {
+                continue;
+            }
+            let (pr, pf) = (rank, sq % 8);
+            let d_own = ((okr as i32 - pr as i32).abs()).max((okf as i32 - pf as i32).abs());
+            let d_enemy = ((ekr as i32 - pr as i32).abs()).max((ekf as i32 - pf as i32).abs());
+            bonus += (6 - d_own.min(6)) * KING_ESCORT_OWN_EG;
+            bonus += d_enemy.min(6) * KING_ESCORT_ENEMY_EG;
+        }
+        bonus
+    }
+
+    /// v1.3.1: масштаб оценки (0..100) для мёртво-ничейных матерьялов.
+    /// Без пешек и тяжёлых фигур, у каждой стороны максимум одна лёгкая:
+    /// такие позиции ничьи (KBvKB, KNvKN, KBvKN и т.п.) — не даём движку
+    /// гоняться за несуществующим выигрышем в матче.
+    fn eval_scale(board: &Board) -> i32 {
+        let p = Piece::Pawn as usize;
+        let r = Piece::Rook as usize;
+        let q = Piece::Queen as usize;
+        if board.pieces[0][p] != 0
+            || board.pieces[1][p] != 0
+            || board.pieces[0][r] != 0
+            || board.pieces[1][r] != 0
+            || board.pieces[0][q] != 0
+            || board.pieces[1][q] != 0
+        {
+            return 100;
+        }
+        let n = Piece::Knight as usize;
+        let b = Piece::Bishop as usize;
+        let white_minors = (board.pieces[0][n] | board.pieces[0][b]).count_ones();
+        let black_minors = (board.pieces[1][n] | board.pieces[1][b]).count_ones();
+        if white_minors <= 1 && black_minors <= 1 {
+            return 0;
+        }
+        100
     }
 
     /// Ладьи: открытая/полуоткрытая вертикаль, 7-я (относительная) горизонталь.
@@ -945,3 +1047,4 @@ mod tests {
         assert_eq!(Evaluator::evaluate(&w), Evaluator::evaluate(&b));
     }
 }
+

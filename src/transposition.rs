@@ -1,51 +1,87 @@
 // Transposition Table - stores previously evaluated positions
 // Significantly speeds up search by avoiding re-evaluation
+//
+// v1.3.1: записи упакованы в 16 байт (вдвое плотнее прежних 32+ байт):
+//   * полный Zobrist-ключ (u64) — без ложных совпадений;
+//   * ход — 16-битная упаковка from|to|promo (Move::packed);
+//   * счёт — i32, глубина — u8, тип узла (2 бита) + возраст (6 бит) — один байт.
+// Это удваивает ёмкость при том же объёме памяти и укладывает 4 записи
+// в одну кэш-линию. Возраст циклически вращается по модулю 64 — прежняя
+// схема «age < current» ломалась на переполнении u8 раз в 256 поисков.
 
 use crate::zobrist::ZobristHash;
 use crate::board::Move;
 
 const DEFAULT_TT_SIZE_MB: usize = 128;
-const BYTES_PER_ENTRY: usize = std::mem::size_of::<TTEntry>();
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum NodeType {
-    Exact,      // PV node - exact score
-    LowerBound, // All node - beta cutoff (score >= beta)
-    UpperBound, // Cut node - score <= alpha
+    Exact = 0,      // PV node - exact score
+    LowerBound = 1, // All node - beta cutoff (score >= beta)
+    UpperBound = 2, // Cut node - score <= alpha
+}
+
+impl NodeType {
+    #[inline]
+    fn from_bits(bits: u8) -> Self {
+        match bits & 0b11 {
+            1 => NodeType::LowerBound,
+            2 => NodeType::UpperBound,
+            _ => NodeType::Exact,
+        }
+    }
+
+    #[inline]
+    fn to_bits(self) -> u8 {
+        self as u8
+    }
 }
 
 /// v1.1.0: полный снимок записи TT — для singular extensions нужен доступ
 /// к глубине/типу узла/ходу без повторного лукапа.
+/// v1.3.1: ход возвращается в упакованном виде (u16) — для сравнения
+/// с генерированными ходами этого достаточно, полная структура не нужна.
 #[derive(Clone, Copy)]
 pub struct TTData {
     pub depth: u8,
     pub score: i32,
     pub node_type: NodeType,
-    pub best_move: Option<Move>,
+    /// Упакованный ход (Move::packed), None = ход не сохранён
+    pub packed_move: Option<u16>,
 }
 
+/// Компактная запись TT: ровно 16 байт (4 записи на кэш-линию).
 #[derive(Clone, Copy)]
 pub struct TTEntry {
-    pub hash: ZobristHash,
-    pub depth: u8,
-    pub score: i32,
-    pub node_type: NodeType,
-    pub best_move: Option<Move>,
-    pub age: u8,
+    key: ZobristHash,
+    packed_move: u16,
+    score: i32,
+    depth: u8,
+    /// биты 0-1: NodeType; биты 2-7: возраст (по модулю 64)
+    meta: u8,
 }
 
-impl Default for TTEntry {
-    fn default() -> Self {
-        Self {
-            hash: 0,
-            depth: 0,
-            score: 0,
-            node_type: NodeType::Exact,
-            best_move: None,
-            age: 0,
-        }
+const AGE_BITS_SHIFT: u32 = 2;
+const AGE_MASK: u8 = 0b1111_1100;
+const AGE_WRAP: u8 = 64;
+
+impl TTEntry {
+    const EMPTY: TTEntry = TTEntry {
+        key: 0,
+        packed_move: 0,
+        score: 0,
+        depth: 0,
+        meta: 0,
+    };
+
+    #[inline]
+    fn age(&self) -> u8 {
+        (self.meta & AGE_MASK) >> AGE_BITS_SHIFT
     }
 }
+
+// Компиляторная гарантия размера: упаковка не должна «разъехаться»
+const _: () = assert!(std::mem::size_of::<TTEntry>() == 16);
 
 pub struct TranspositionTable {
     entries: Vec<TTEntry>,
@@ -59,7 +95,7 @@ pub struct TranspositionTable {
 
 impl TranspositionTable {
     pub fn new(size_mb: usize) -> Self {
-        let wanted = (size_mb.max(1) * 1024 * 1024) / BYTES_PER_ENTRY;
+        let wanted = (size_mb.max(1) * 1024 * 1024) / std::mem::size_of::<TTEntry>();
         // Округляем вниз до степени двойки: индексация по AND вместо деления
         let mut size = wanted.next_power_of_two();
         if size > wanted {
@@ -67,7 +103,7 @@ impl TranspositionTable {
         }
         let size = size.max(1);
         Self {
-            entries: vec![TTEntry::default(); size],
+            entries: vec![TTEntry::EMPTY; size],
             size,
             mask: size - 1,
             current_age: 0,
@@ -81,6 +117,7 @@ impl TranspositionTable {
         Self::new(DEFAULT_TT_SIZE_MB)
     }
 
+    #[inline]
     fn index(&self, hash: ZobristHash) -> usize {
         (hash as usize) & self.mask
     }
@@ -89,10 +126,10 @@ impl TranspositionTable {
         let idx = self.index(hash);
         let entry = &self.entries[idx];
 
-        if entry.hash == hash && entry.depth >= depth {
+        if entry.key == hash && entry.depth >= depth {
             self.hits += 1;
 
-            match entry.node_type {
+            match entry.node_type_from_meta() {
                 NodeType::Exact => return Some(entry.score),
                 NodeType::LowerBound => {
                     if entry.score >= beta {
@@ -120,13 +157,17 @@ impl TranspositionTable {
         let idx = self.index(hash);
         let entry = &self.entries[idx];
 
-        if entry.hash == hash {
+        if entry.key == hash {
             self.hits += 1;
             Some(TTData {
                 depth: entry.depth,
                 score: entry.score,
-                node_type: entry.node_type,
-                best_move: entry.best_move,
+                node_type: entry.node_type_from_meta(),
+                packed_move: if entry.packed_move != 0 {
+                    Some(entry.packed_move)
+                } else {
+                    None
+                },
             })
         } else {
             self.misses += 1;
@@ -134,52 +175,43 @@ impl TranspositionTable {
         }
     }
 
-    pub fn store(&mut self, hash: ZobristHash, depth: u8, score: i32, node_type: NodeType, best_move: Option<Move>) {
+    pub fn store(
+        &mut self,
+        hash: ZobristHash,
+        depth: u8,
+        score: i32,
+        node_type: NodeType,
+        best_move: Option<Move>,
+    ) {
         let idx = self.index(hash);
         let entry = &mut self.entries[idx];
 
         // Replacement strategy: replace if:
         // 1. Empty slot
-        // 2. Old age (запись из прошлого поиска)
-        // 3. Not shallower search
-        //
-        // v1.2.0: убран особый случай «та же позиция — заменяем всегда»:
-        // qsearch теперь пишет записи depth 0, и они ЗАТИРАЛИ глубокие
-        // записи основной фазы для той же позиции, ухудшая отсечения.
-        // Теперь более мелкая запись не может вытеснить более глубокую.
-        let should_replace = entry.hash == 0
-            || entry.age < self.current_age
+        // 2. Запись из другого поиска (возраст не совпал; вращается по модулю 64,
+        //    поэтому схема не ломается на переполнении, как прежняя «age < current»)
+        // 3. Not shallower search (более мелкая запись не вытесняет более глубокую)
+        let should_replace = entry.key == 0
+            || entry.age() != self.current_age
             || depth >= entry.depth;
 
         if should_replace {
-            if entry.hash == 0 {
+            if entry.key == 0 {
                 self.used += 1;
             }
             *entry = TTEntry {
-                hash,
-                depth,
+                key: hash,
+                packed_move: best_move.map_or(0, Move::packed),
                 score,
-                node_type,
-                best_move,
-                age: self.current_age,
+                depth,
+                meta: node_type.to_bits() | ((self.current_age << AGE_BITS_SHIFT) & AGE_MASK),
             };
-        }
-    }
-
-    pub fn get_best_move(&self, hash: ZobristHash) -> Option<Move> {
-        let idx = self.index(hash);
-        let entry = &self.entries[idx];
-
-        if entry.hash == hash {
-            entry.best_move
-        } else {
-            None
         }
     }
 
     pub fn clear(&mut self) {
         for entry in &mut self.entries {
-            *entry = TTEntry::default();
+            *entry = TTEntry::EMPTY;
         }
         self.used = 0;
         self.hits = 0;
@@ -187,7 +219,7 @@ impl TranspositionTable {
     }
 
     pub fn new_search(&mut self) {
-        self.current_age = self.current_age.wrapping_add(1);
+        self.current_age = (self.current_age + 1) % AGE_WRAP;
     }
 
     pub fn hit_rate(&self) -> f64 {
@@ -216,6 +248,13 @@ impl TranspositionTable {
     }
 }
 
+impl TTEntry {
+    #[inline]
+    fn node_type_from_meta(&self) -> NodeType {
+        NodeType::from_bits(self.meta)
+    }
+}
+
 #[derive(Debug)]
 pub struct TTStats {
     pub size: usize,
@@ -228,6 +267,24 @@ pub struct TTStats {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::board::{Piece, Move};
+
+    fn sample_move() -> Move {
+        Move {
+            from: 12,
+            to: 28,
+            piece: Piece::Knight,
+            captured: None,
+            promotion: None,
+            is_castle: false,
+            is_en_passant: false,
+        }
+    }
+
+    #[test]
+    fn tt_entry_is_16_bytes() {
+        assert_eq!(std::mem::size_of::<TTEntry>(), 16);
+    }
 
     #[test]
     fn test_tt_store_and_probe() {
@@ -238,6 +295,19 @@ mod tests {
 
         let score = tt.probe(hash, 5, -1000, 1000);
         assert_eq!(score, Some(100));
+    }
+
+    #[test]
+    fn test_tt_packed_move_roundtrip() {
+        let mut tt = TranspositionTable::new(1);
+        let hash = 999u64;
+        let mv = sample_move();
+
+        tt.store(hash, 3, -50, NodeType::LowerBound, Some(mv));
+        let data = tt.probe_full(hash).expect("запись должна быть на месте");
+        assert_eq!(data.packed_move, Some(mv.packed()));
+        assert_eq!(data.node_type, NodeType::LowerBound);
+        assert_eq!(data.score, -50);
     }
 
     #[test]
@@ -263,5 +333,24 @@ mod tests {
         tt.clear();
 
         assert_eq!(tt.probe(12345, 5, -1000, 1000), None);
+    }
+
+    #[test]
+    fn test_age_wraps_without_false_freshness() {
+        // Прежняя схема «age < current» ломалась на переполнении u8:
+        // после 256 поисков запись казалась «свежей». Теперь возраст вращается
+        // по модулю 64 и сравнивается на неравенство.
+        let mut tt = TranspositionTable::new(1);
+        let hash = 777u64;
+        tt.store(hash, 2, 10, NodeType::Exact, None);
+
+        for _ in 0..300 {
+            tt.new_search();
+        }
+        // Возраст записи давно не совпадает с текущим — запись вытесняется даже мелкой
+        tt.store(hash, 1, 20, NodeType::Exact, None);
+        let data = tt.probe_full(hash).expect("запись должна перезаписаться");
+        assert_eq!(data.score, 20);
+        assert_eq!(data.depth, 1);
     }
 }

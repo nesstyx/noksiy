@@ -31,21 +31,29 @@ impl SEE {
         10000, // King
     ];
 
-    /// Static Exchange Evaluation хода-взятия `mv`.
+    /// Static Exchange Evaluation хода `mv` (v1.3.1: работает и для тихих ходов
+    /// и для превращений — «жертва» на поле `to` анализируется тем же swap-алгоритмом).
     /// Возвращает материальный итог обмена с точки зрения делающего ход.
     pub fn evaluate(board: &Board, mv: &Move) -> i32 {
-        let Some(captured) = mv.captured else {
-            return 0; // не взятие — SEE неприменим
+        let victim_value = mv
+            .captured
+            .map_or(0, |captured| Self::PIECE_VALUES[captured as usize]);
+
+        // Превращение: после постановки на `to` стоит уже новая фигура
+        let mut attacker_piece = mv.piece;
+        let promo_bonus = match mv.promotion {
+            Some(p) => {
+                attacker_piece = p;
+                Self::PIECE_VALUES[p as usize] - Self::PIECE_VALUES[Piece::Pawn as usize]
+            }
+            None => 0,
         };
 
-        let victim_value = Self::PIECE_VALUES[captured as usize];
-
         let mut gain = [0i32; 32];
-        gain[0] = victim_value;
+        gain[0] = victim_value + promo_bonus;
         let mut d = 0usize;
 
         // Фигура, стоящая на `to` после нашего взятия (следующий взявший её получит её цену)
-        let mut attacker_piece = mv.piece;
         // Клетка, с которой уходит атакующий, освобождается для рентгеновских атакеров
         let mut occupied = board.all_occupied ^ (1u64 << mv.from);
         let mut attackers = Self::get_all_attackers(board, mv.to);
@@ -245,15 +253,47 @@ impl SEE {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::board::MoveList;
     use crate::movegen::MoveGenerator;
 
     /// Находит легальный ход from->to и заполняет его поля (piece/captured/флаги)
     fn find_move(board: &Board, from: u8, to: u8) -> Move {
-        *MoveGenerator::get()
-            .generate_moves(board)
+        let mut list = MoveList::new();
+        MoveGenerator::get().generate_moves(board, &mut list);
+        *list
             .iter()
             .find(|m| m.from == from && m.to == to)
             .expect("ход должен быть легальным")
+    }
+
+    #[test]
+    fn quiet_move_into_pawn_attack_is_losing() {
+        // v1.3.1: SEE для тихих ходов. Пешка a2-a4, пешка b5 забирает её,
+        // отбить некому: пешка пропадает => -100
+        let b = Board::from_fen("4k3/8/8/1p6/8/8/P7/4K3 w - - 0 1");
+        let mv = find_move(&b, 8, 24); // Pa2-a4
+        assert_eq!(mv.captured, None);
+        assert_eq!(mv.piece, Piece::Pawn);
+        assert_eq!(SEE::evaluate(&b, &mv), -100, "тихий ход под удар пешки = -100");
+    }
+
+    #[test]
+    fn quiet_move_to_safe_square_is_zero() {
+        // Конь на свободное поле, не атакованное ничем: SEE = 0
+        let b = Board::from_fen("4k3/8/8/8/8/8/4N3/4K3 w - - 0 1");
+        let mv = find_move(&b, 12, 22); // Ne2-g3
+        assert_eq!(SEE::evaluate(&b, &mv), 0, "безопасный тихий ход = 0");
+    }
+
+    #[test]
+    fn promotion_capture_see_includes_promo_value() {
+        // Пешка b7 бьёт ладью a8 и превращается в ферзя:
+        // жертва R(+500) + бонус превращения Q-P(+800) = +1300
+        let b = Board::from_fen("r3k3/1P6/8/8/8/8/8/4K3 w - - 0 1");
+        let promo = find_move(&b, 49, 56); // Pb7xa8=Q
+        assert_eq!(promo.promotion, Some(Piece::Queen));
+        assert_eq!(promo.captured, Some(Piece::Rook));
+        assert_eq!(SEE::evaluate(&b, &promo), 500 + 800, "взятие с превращением = +1300");
     }
 
     #[test]

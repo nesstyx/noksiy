@@ -48,7 +48,7 @@ impl Color {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Move {
     pub from: u8,
     pub to: u8,
@@ -57,6 +57,130 @@ pub struct Move {
     pub promotion: Option<Piece>,
     pub is_castle: bool,
     pub is_en_passant: bool,
+}
+
+impl Move {
+    /// Заглушка для инициализации буферов (не является реальным ходом).
+    pub const NONE: Move = Move {
+        from: 0,
+        to: 0,
+        piece: Piece::Pawn,
+        captured: None,
+        promotion: None,
+        is_castle: false,
+        is_en_passant: false,
+    };
+
+    /// v1.3.1: компактное 16-битное представление хода для TT:
+    /// from (6 бит) | to (6 бит) | превращение (3 бита: 0 = нет, иначе 1 + индекс фигуры).
+    /// У реального хода from != to, поэтому packed == 0 однозначно означает «хода нет».
+    #[inline]
+    pub fn packed(self) -> u16 {
+        (self.from as u16)
+            | ((self.to as u16) << 6)
+            | ((self.promotion.map_or(0u16, |p| 1 + p as u16)) << 12)
+    }
+}
+
+/// v1.3.1: максимальное число ходов в позиции (переборные позиции не превышают ~218).
+pub const MAX_MOVES: usize = 256;
+
+/// v1.3.1: список ходов на стеке — вместо Vec<Move> в каждом узле поиска.
+/// Устраняет аллокации в горячем пути: генерация заполняет буфер, а сортировка
+/// выполняется ленивым выбором максимума (pick_next) поверх параллельного
+/// массива оценок. Эквивалентно стабильной сортировке по убыванию оценки:
+/// pick_next всегда выбирает ПЕРВЫЙ максимум, как это делает стабильная сортировка.
+#[derive(Clone, Copy)]
+pub struct MoveList {
+    pub moves: [Move; MAX_MOVES],
+    pub scores: [i32; MAX_MOVES],
+    len: usize,
+}
+
+impl MoveList {
+    pub fn new() -> Self {
+        Self {
+            moves: [Move::NONE; MAX_MOVES],
+            scores: [0; MAX_MOVES],
+            len: 0,
+        }
+    }
+
+    /// v1.3.1: дешёвый сброс для переиспользуемых пулов (без зануления массивов).
+    #[inline]
+    pub fn reset(&mut self) {
+        self.len = 0;
+    }
+
+    #[inline]
+    pub fn push(&mut self, mv: Move) {
+        if self.len < MAX_MOVES {
+            self.moves[self.len] = mv;
+            self.len += 1;
+        }
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    pub fn iter(&self) -> std::slice::Iter<'_, Move> {
+        self.moves[..self.len].iter()
+    }
+
+    /// Оставляет только ходы, для которых `keep` возвращает true (порядок сохраняется).
+    pub fn retain(&mut self, mut keep: impl FnMut(&Move) -> bool) {
+        let mut w = 0usize;
+        for i in 0..self.len {
+            if keep(&self.moves[i]) {
+                self.moves[w] = self.moves[i];
+                self.scores[w] = self.scores[i];
+                w += 1;
+            }
+        }
+        self.len = w;
+    }
+
+    /// Оценка хода с индексом `idx`.
+    #[inline]
+    pub fn score(&self, idx: usize) -> i32 {
+        self.scores[idx]
+    }
+
+    #[inline]
+    pub fn set_score(&mut self, idx: usize, score: i32) {
+        self.scores[idx] = score;
+    }
+
+    /// Ленивый выбор хода: ищет максимум оценки в суффиксе [start..len),
+    /// ставит его на позицию `start` (swap) и возвращает новый индекс.
+    /// Выбирается первый максимум слева — как в стабильной сортировке.
+    #[inline]
+    pub fn pick_next(&mut self, start: usize) -> usize {
+        let mut best = start;
+        let mut best_score = self.scores[start];
+        for i in (start + 1)..self.len {
+            if self.scores[i] > best_score {
+                best_score = self.scores[i];
+                best = i;
+            }
+        }
+        self.moves.swap(start, best);
+        self.scores.swap(start, best);
+        best
+    }
+}
+
+impl Default for MoveList {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -407,15 +531,16 @@ mod tests {
     use super::*;
     use crate::movegen::MoveGenerator;
     use crate::zobrist::Zobrist;
-
     fn perft(board: &Board, gen: &MoveGenerator, depth: u8) -> u64 {
         if depth == 0 {
             return 1;
         }
         let mut nodes = 0u64;
-        for mv in gen.generate_moves(board) {
+        let mut list = MoveList::new();
+        gen.generate_moves(board, &mut list);
+        for i in 0..list.len() {
             let mut b = *board;
-            b.make_move(mv);
+            b.make_move(list.moves[i]);
             nodes += perft(&b, gen, depth - 1);
         }
         nodes
@@ -522,14 +647,15 @@ mod tests {
         for fen in starts {
             let mut board = Board::from_fen(fen);
             for _ in 0..160 {
-                let moves = gen.generate_moves(&board);
-                if moves.is_empty() {
+                let mut list = MoveList::new();
+                gen.generate_moves(&board, &mut list);
+                if list.is_empty() {
                     break;
                 }
                 rng ^= rng << 13;
                 rng ^= rng >> 7;
                 rng ^= rng << 17;
-                let mv = moves[(rng as usize) % moves.len()];
+                let mv = list.moves[(rng as usize) % list.len()];
                 board.make_move(mv);
                 assert_eq!(
                     board.hash,
@@ -557,14 +683,15 @@ mod tests {
         for fen in starts {
             let mut board = Board::from_fen(fen);
             for _ in 0..160 {
-                let moves = gen.generate_moves(&board);
-                if moves.is_empty() {
+                let mut list = MoveList::new();
+                gen.generate_moves(&board, &mut list);
+                if list.is_empty() {
                     break;
                 }
                 rng ^= rng << 13;
                 rng ^= rng >> 7;
                 rng ^= rng << 17;
-                let mv = moves[(rng as usize) % moves.len()];
+                let mv = list.moves[(rng as usize) % list.len()];
                 board.make_move(mv);
                 assert_eq!(
                     board.pawn_hash,

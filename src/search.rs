@@ -1,10 +1,12 @@
-use crate::board::{Board, Move, Piece};
+use crate::board::{Board, Move, Piece, MoveList};
 use crate::movegen::MoveGenerator;
 use crate::evaluation::Evaluator;
 use crate::magic::MagicBitboards;
 use crate::zobrist::Zobrist;
 use crate::transposition::{TranspositionTable, NodeType};
 use crate::see::SEE;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const MAX_DEPTH: u8 = 64;
@@ -34,7 +36,8 @@ const RFP_MAX_DEPTH: u8 = 5;
 const HISTORY_LIMIT: i32 = 400_000;
 
 // Late Move Pruning: сколько тихих ходов ищем полностью (v1.1.0: добавлена глубина 4)
-const LMP_LIMIT: [usize; 5] = [0, 6, 10, 15, 24];
+// v1.3.1: диапазон расширен до глубины 7 с плавным ростом лимитов
+const LMP_LIMIT: [usize; 8] = [0, 6, 10, 15, 24, 34, 46, 60];
 
 // ProbCut: усечённый поиск «выгодных» взятий вместо полного дерева
 const PROBCUT_MIN_DEPTH: u8 = 5;
@@ -56,6 +59,9 @@ pub struct SearchInfo {
     pub start_time: Instant,
     pub time_limit: Option<Duration>,
     pub stop: bool,
+    /// v1.3.1: внешний флаг остановки (команда UCI "stop" из GUI/раннера).
+    /// Проверяется дёшево — раз в 2048 узлов в poll().
+    pub stop_flag: Option<Arc<AtomicBool>>,
 }
 
 impl SearchInfo {
@@ -65,6 +71,7 @@ impl SearchInfo {
             start_time: Instant::now(),
             time_limit: None,
             stop: false,
+            stop_flag: None,
         }
     }
 
@@ -72,6 +79,11 @@ impl SearchInfo {
     pub fn should_stop(&self) -> bool {
         if self.stop {
             return true;
+        }
+        if let Some(flag) = &self.stop_flag {
+            if flag.load(Ordering::Relaxed) {
+                return true;
+            }
         }
         if let Some(limit) = self.time_limit {
             if self.start_time.elapsed() >= limit {
@@ -81,8 +93,9 @@ impl SearchInfo {
         false
     }
 
-    /// Дешёвая проверка для горячего пути: часы читаем раз в 2048 узлов,
-    /// а при истечении времени взводим флаг `stop`, который уже не сбрасывается.
+    /// Дешёвая проверка для горячего пути: часы и внешний stop-флаг читаем
+    /// раз в 2048 узлов, а при срабатывании взводим флаг `stop`,
+    /// который уже не сбрасывается.
     #[inline]
     fn poll(&mut self) -> bool {
         if self.stop {
@@ -91,6 +104,11 @@ impl SearchInfo {
         if self.nodes & 2047 == 0 {
             if let Some(limit) = self.time_limit {
                 if self.start_time.elapsed() >= limit {
+                    self.stop = true;
+                }
+            }
+            if let Some(flag) = &self.stop_flag {
+                if flag.load(Ordering::Relaxed) {
                     self.stop = true;
                 }
             }
@@ -118,6 +136,11 @@ pub struct Search {
     path: [u64; MAX_DEPTH as usize],   // хэши позиций на текущей ветке (для повторений)
     path_moves: [Option<Move>; MAX_DEPTH as usize], // ходы на текущей ветке (для continuation history)
     game_history: Vec<u64>,            // хэши позиции партии (повторения с учётом истории)
+    // v1.3.1: пулы списков ходов — по одному на ply, переиспользуются между узлами.
+    // Заносятся один раз при создании; reset() в узле стоит O(1) (просто len=0).
+    // Это устраняет и аллокации, и зануление ~3 КБ на узел.
+    move_pool: Vec<MoveList>,   // для основной рекурсии search()
+    qmove_pool: Vec<MoveList>,  // для quiescence() (razoring вызывает qsearch на том же ply)
     root_depth: u8,
 }
 
@@ -145,6 +168,8 @@ impl Search {
             path: [0; MAX_DEPTH as usize],
             path_moves: [None; MAX_DEPTH as usize],
             game_history: Vec::new(),
+            move_pool: (0..MAX_DEPTH).map(|_| MoveList::new()).collect(),
+            qmove_pool: (0..MAX_DEPTH).map(|_| MoveList::new()).collect(),
             root_depth: 0,
         }
     }
@@ -160,9 +185,11 @@ impl Search {
         depth: u8,
         time_limit: Option<Duration>,
         game_history: &[u64],
+        stop_flag: Option<Arc<AtomicBool>>,
     ) -> Option<Move> {
         let mut info = SearchInfo::new();
         info.time_limit = time_limit;
+        info.stop_flag = stop_flag;
 
         let depth = depth.min(MAX_DEPTH - 4);
         self.game_history = game_history.to_vec();
@@ -200,7 +227,10 @@ impl Search {
 
         // Iterative deepening with aspiration windows
         for current_depth in 1..=depth {
-            if info.should_stop() {
+            // v1.3.1: итерация глубины 1 всегда доигрывается, даже если бюджет
+            // времени уже исчерпан — гарантирует осмысленный bestmove вместо
+            // случайного фолбэка (итерация 1 занимает микросекунды).
+            if current_depth > 1 && info.should_stop() {
                 break;
             }
 
@@ -269,7 +299,12 @@ impl Search {
                 }
             }
 
-            if !info.should_stop() {
+            // v1.3.1: результат итерации отбрасываем только если поиск был
+            // ПРЕРВАН изнутри (info.stop — взводится poll() при нехватке времени
+            // или внешнем stop на границе 2048 узлов). Внешний stop-флаг при
+            // этом не обязан убивать уже завершённую итерацию: глубина 1
+            // всегда доигрывается и даёт корректный bestmove.
+            if !info.stop {
                 prev_score = best_score;
                 let new_best = self.pv_table[0][0];
                 // Обновляем счётчик стабильности лучшего хода
@@ -323,37 +358,47 @@ impl Search {
 
         // Страховка: отдаём только легальный ход. Если найденного хода нет среди
         // легальных (или его нет вовсе) — берём лучший по упрощённой сортировке.
-        let mut legal = self.movegen.generate_moves(board);
+        let mut legal = MoveList::new();
+        self.movegen.generate_moves(board, &mut legal);
         if let Some(bm) = best_move {
             let key = self.format_move(&bm);
-            if let Some(found) = legal.iter().find(|m| self.format_move(m) == key) {
-                return Some(*found);
+            for i in 0..legal.len() {
+                if self.format_move(&legal.moves[i]) == key {
+                    return Some(legal.moves[i]);
+                }
             }
         }
 
-        legal.sort_by_key(|m| {
+        let us = board.side_to_move as usize;
+        let mut best_idx = 0usize;
+        let mut best_key = i32::MIN;
+        for i in 0..legal.len() {
+            let mv = legal.moves[i];
             let mut s = 0;
-            if let Some(c) = m.captured {
+            if let Some(c) = mv.captured {
                 s -= 1_000_000 + Self::piece_value(c);
             }
-            if m.promotion.is_some() {
+            if mv.promotion.is_some() {
                 s -= 900_000;
             }
-            if m.captured.is_none() {
-                s -= self.history_table[board.side_to_move as usize][m.from as usize][m.to as usize];
+            if mv.captured.is_none() {
+                s -= self.history_table[us][mv.from as usize][mv.to as usize];
             }
-            s
-        });
-        legal.into_iter().next()
+            if s > best_key {
+                best_key = s;
+                best_idx = i;
+            }
+        }
+        if legal.is_empty() {
+            None
+        } else {
+            Some(legal.moves[best_idx])
+        }
     }
 
-    /// Сравнение ходов по существу (from/to/promotion): у Move нет PartialEq
+    /// Сравнение ходов по существу — с v1.3.1 у Move есть PartialEq
     fn same_move(a: Option<Move>, b: Option<Move>) -> bool {
-        match (a, b) {
-            (Some(x), Some(y)) => x.from == y.from && x.to == y.to && x.promotion == y.promotion,
-            (None, None) => true,
-            _ => false,
-        }
+        a == b
     }
 
     #[inline]
@@ -388,7 +433,7 @@ impl Search {
         ply: u8,
         do_null: bool,
         prev_move: Option<Move>,
-        excluded: Option<Move>,
+        excluded: Option<u16>,
         info: &mut SearchInfo,
     ) -> i32 {
         info.nodes += 1;
@@ -418,7 +463,8 @@ impl Search {
         // Правило 50 ходов. Мат важнее ничьей: под шахом проверяем, есть ли мат.
         if board.halfmove_clock >= 100 {
             if in_check {
-                let escapes = self.movegen.generate_moves(board);
+                let mut escapes = MoveList::new();
+                self.movegen.generate_moves(board, &mut escapes);
                 return if escapes.is_empty() {
                     -MATE_SCORE + ply as i32
                 } else {
@@ -478,7 +524,7 @@ impl Search {
             return self.quiescence(board, alpha, beta, ply, info);
         }
 
-        let tt_move = tte.and_then(|d| d.best_move);
+        let tt_move = tte.and_then(|d| d.packed_move);
 
         // Internal Iterative Reduction: в узле нет хода из TT — нет и хорошего
         // кандидата для сортировки, урезаем глубину, чтобы не строить дерево вслепую.
@@ -542,11 +588,18 @@ impl Search {
             return static_eval - rfp_margin;
         }
 
-        let moves = self.movegen.generate_moves(board);
+        // v1.3.1: генерация в пул ходов этого ply (переиспользуется между узлами)
+        let ply_idx = ply as usize;
+        let move_len = {
+            let list = &mut self.move_pool[ply_idx];
+            list.reset();
+            self.movegen.generate_moves(board, list);
+            list.len()
+        };
 
         // Checkmate/stalemate detection — до отсечений: пат и мат нельзя
         // «отрезать» null move'ом или ProbCut'ом
-        if moves.is_empty() {
+        if move_len == 0 {
             if in_check {
                 return -MATE_SCORE + ply as i32; // Prefer faster mate
             } else {
@@ -608,15 +661,16 @@ impl Search {
         {
             let probcut_beta = beta + PROBCUT_BETA_MARGIN;
             let mut tried = 0usize;
-            for mv in moves.iter() {
+            for mi in 0..move_len {
+                let mv = self.move_pool[ply_idx].moves[mi];
                 if mv.captured.is_none() || tried >= PROBCUT_MAX_MOVES {
                     continue;
                 }
-                if static_eval + SEE::evaluate(board, mv) < probcut_beta {
+                if static_eval + SEE::evaluate(board, &mv) < probcut_beta {
                     continue;
                 }
                 let mut pc_board = *board;
-                pc_board.make_move(*mv);
+                pc_board.make_move(mv);
                 tried += 1;
                 let pc_score = -self.search(
                     &pc_board,
@@ -672,12 +726,15 @@ impl Search {
             None
         };
 
-        let mut ordered_moves = self.order_moves(moves, tt_move, ply, counter, ch1, ch2, us);
+        // v1.3.1: вместо аллоцирующей сортировки — один проход оценки ходов
+        // (score_moves), дальше в цикле лениво выбирается максимум (pick_next).
+        self.score_moves(ply_idx, move_len, tt_move, ply, counter, ch1, ch2, us);
 
         // Исключённый ход (singular-тест) в этом узле не ищем вовсе
         if let Some(ex) = excluded {
-            ordered_moves.retain(|m| !(m.from == ex.from && m.to == ex.to && m.promotion == ex.promotion));
+            self.move_pool[ply_idx].retain(|m| m.packed() != ex);
         }
+        let move_len = self.move_pool[ply_idx].len();
 
         let mut best_move = None;
         let original_alpha = alpha;
@@ -689,19 +746,24 @@ impl Search {
         let mut searched_quiets: [Option<Move>; 32] = [None; 32];
         let mut searched_quiets_len = 0usize;
 
-        for (move_num, mv) in ordered_moves.iter().enumerate() {
+        // v1.3.1: ленивый выбор хода с максимальной оценкой (эквивалент
+        // стабильной сортировки, но без аллокаций и полной сортировки)
+        for move_num in 0..move_len {
+            self.move_pool[ply_idx].pick_next(move_num);
+            let mv = self.move_pool[ply_idx].moves[move_num];
             let is_quiet = mv.captured.is_none() && mv.promotion.is_none();
             // Даёт ли ход шах — считаем ДО make_move (дёшево), чтобы отсечения
             // не тратили время на применение хода
-            let gives_check = Self::move_gives_check(board, mv);
+            let gives_check = Self::move_gives_check(board, &mv);
 
-            // Late Move Pruning: на малых глубинах тихие ходы после лимита не ищем
-            let lmp_limit = LMP_LIMIT[depth.min(4) as usize];
+            // Late Move Pruning: тихие ходы после лимита не ищем
+            // v1.3.1: диапазон расширен до глубины 7
+            let lmp_limit = LMP_LIMIT[depth.min(7) as usize];
             if !is_pv_node
                 && !in_check
                 && !gives_check
                 && is_quiet
-                && depth <= 4
+                && depth <= 7
                 && move_num > 0
                 && quiet_count >= lmp_limit
             {
@@ -731,24 +793,37 @@ impl Search {
                 && !in_check
             {
                 let see_threshold = if depth <= 5 { 0 } else { -(60 * depth as i32) };
-                if SEE::evaluate(board, mv) < see_threshold {
+                if SEE::evaluate(board, &mv) < see_threshold {
                     continue; // Skip losing capture
                 }
             }
 
+            // v1.3.1: отсечение тихих ходов с заведомо проигрышным SEE —
+            // фигура идёт на поле, где её забирают с материальным выигрышем.
+            // Порог растёт с глубиной (SEE-версия futility-подобного отсечения).
+            if !is_pv_node
+                && move_num > 0
+                && depth <= 8
+                && is_quiet
+                && !gives_check
+                && !in_check
+                && SEE::evaluate(board, &mv) < -(depth as i32 * depth as i32)
+            {
+                continue;
+            }
+
             let mut new_board = *board;
-            new_board.make_move(*mv);
+            new_board.make_move(mv);
             if is_quiet {
                 quiet_count += 1;
                 if searched_quiets_len < searched_quiets.len() {
-                    searched_quiets[searched_quiets_len] = Some(*mv);
+                    searched_quiets[searched_quiets_len] = Some(mv);
                     searched_quiets_len += 1;
                 }
             }
 
             // Check extension / singular extension
-            let is_tt_move = tt_move
-                .map_or(false, |tm| tm.from == mv.from && tm.to == mv.to && tm.promotion == mv.promotion);
+            let is_tt_move = tt_move.map_or(false, |tm| tm == mv.packed());
             let can_extend = depth < MAX_DEPTH - 1 && ply < self.root_depth.saturating_mul(2);
             let extension: u8 = if (gives_check || (singular && is_tt_move)) && can_extend {
                 1
@@ -766,7 +841,7 @@ impl Search {
                     -alpha,
                     ply + 1,
                     true,
-                    Some(*mv),
+                    Some(mv),
                     None,
                     info
                 );
@@ -808,7 +883,7 @@ impl Search {
                     -alpha,
                     ply + 1,
                     true,
-                    Some(*mv),
+                    Some(mv),
                     None,
                     info
                 );
@@ -822,7 +897,7 @@ impl Search {
                         -alpha,
                         ply + 1,
                         true,
-                        Some(*mv),
+                        Some(mv),
                         None,
                         info
                     );
@@ -837,7 +912,7 @@ impl Search {
                         -alpha,
                         ply + 1,
                         true,
-                        Some(*mv),
+                        Some(mv),
                         None,
                         info
                     );
@@ -854,11 +929,11 @@ impl Search {
                 // реальный счёт, а не границу beta: больше информации для
                 // последующих отсечений и сортировки)
                 if mv.captured.is_none() {
-                    self.store_killer_move(*mv, ply);
+                    self.store_killer_move(mv, ply);
 
                     // Контрход: лучший ответ на предыдущий ход в этой ветке
                     if let Some(pm) = prev_move {
-                        self.counter_moves[us][pm.piece as usize][pm.to as usize] = Some(*mv);
+                        self.counter_moves[us][pm.piece as usize][pm.to as usize] = Some(mv);
                     }
 
                     // i32 вместо u8: (depth * depth) в u8 переполняется при depth >= 16
@@ -916,10 +991,10 @@ impl Search {
 
                 // Ход отсечения обязательно записываем в PV: в корне (мат в 1 упирается
                 // в границу beta) иначе в pv_table[0][0] остаётся ход из прошлого поиска
-                self.pv_table[ply as usize][ply as usize] = Some(*mv);
+                self.pv_table[ply as usize][ply as usize] = Some(mv);
                 self.pv_length[ply as usize] = ply as usize + 1;
 
-                self.tt.store(hash, depth, Self::score_to_tt(score, ply), NodeType::LowerBound, Some(*mv));
+                self.tt.store(hash, depth, Self::score_to_tt(score, ply), NodeType::LowerBound, Some(mv));
                 return score;
             }
 
@@ -927,14 +1002,14 @@ impl Search {
             // он ещё не поднял alpha (полезная информация для TT и сортировки)
             if score > best_score {
                 best_score = score;
-                best_move = Some(*mv);
+                best_move = Some(mv);
             }
 
             if score > alpha {
                 alpha = score;
 
                 // Update PV
-                self.pv_table[ply as usize][ply as usize] = Some(*mv);
+                self.pv_table[ply as usize][ply as usize] = Some(mv);
                 for i in (ply + 1)..(self.pv_length[(ply + 1) as usize] as u8) {
                     self.pv_table[ply as usize][i as usize] = self.pv_table[(ply + 1) as usize][i as usize];
                 }
@@ -996,7 +1071,7 @@ impl Search {
                 _ => {}
             }
         }
-        let tt_move = tte.and_then(|d| d.best_move);
+        let tt_move = tte.and_then(|d| d.packed_move);
 
         let mut best_score = -INFINITY;
         let mut stand_pat = -INFINITY;
@@ -1024,33 +1099,45 @@ impl Search {
         // v1.1.0: генерируем сразу только то, что нужно quiescence —
         // взятия + превращения в ферзя (а под шахом — все уклонения).
         // Раньше генерировались ВСЕ ходы и отфильтровывались на месте.
-        let captures: Vec<Move> = if in_check {
-            self.movegen.generate_moves(board)
-        } else {
-            self.movegen.generate_captures(board)
+        // v1.3.1: пул списков (qmove_pool) — без аллокаций и зануления в узле.
+        let qply = ply as usize;
+        let cap_len = {
+            let list = &mut self.qmove_pool[qply];
+            list.reset();
+            if in_check {
+                self.movegen.generate_moves(board, list);
+            } else {
+                self.movegen.generate_captures(board, list);
+            }
+            list.len()
         };
 
-        if in_check && captures.is_empty() {
+        if in_check && cap_len == 0 {
             return -MATE_SCORE + ply as i32;
         }
 
         let original_alpha = alpha;
 
-        // MVV-LVA ordering (+ TT-ход первым, v1.2.0)
-        let mut captures = captures;
-        captures.sort_by_cached_key(|mv| {
+        // v1.3.1: MVV-LVA оценка (+ TT-ход первым, v1.2.0) в параллельный
+        // массив оценок; порядок задаёт pick_next в цикле ниже.
+        for i in 0..cap_len {
+            let mv = self.qmove_pool[qply].moves[i];
             if let Some(tm) = tt_move {
-                if tm.from == mv.from && tm.to == mv.to && tm.promotion == mv.promotion {
-                    return -10_000_000;
+                if mv.packed() == tm {
+                    self.qmove_pool[qply].set_score(i, 10_000_000);
+                    continue;
                 }
             }
             let victim_value = mv.captured.map(Self::piece_value).unwrap_or(0);
             let attacker_value = Self::piece_value(mv.piece);
             let promo = if mv.promotion.is_some() { 800 } else { 0 };
-            -(victim_value * 10 - attacker_value / 10 + promo)
-        });
+            self.qmove_pool[qply].set_score(i, victim_value * 10 - attacker_value / 10 + promo);
+        }
 
-        for mv in captures {
+        for pick in 0..cap_len {
+            self.qmove_pool[qply].pick_next(pick);
+            let mv = self.qmove_pool[qply].moves[pick];
+
             if !in_check {
                 if let Some(victim) = mv.captured {
                     // Покадровый delta pruning: даже с запасом взятие не дотягивает до alpha
@@ -1206,28 +1293,32 @@ impl Search {
         }
     }
 
-    fn order_moves(
-        &self,
-        mut moves: Vec<Move>,
-        tt_move: Option<Move>,
+    /// v1.3.1: оценка ходов для порядка поиска. Вместо sort_by_cached_key
+    /// (который сам аллоцирует вектор ключей) пишем оценку каждого хода в
+    /// параллельный массив MoveList::scores; реальный порядок задаёт ленивый
+    /// pick_next в цикле поиска. Приоритеты прежние:
+    /// TT > взятия (MVV-LVA) > превращения > киллеры > контрход > история.
+    #[allow(clippy::too_many_arguments)]
+    fn score_moves(
+        &mut self,
+        ply_idx: usize,
+        move_len: usize,
+        tt_move: Option<u16>,
         ply: u8,
         counter: Option<Move>,
         ch1: Option<(usize, usize)>,
         ch2: Option<(usize, usize)>,
         us: usize,
-    ) -> Vec<Move> {
-        // Ход из TT передаётся снаружи: он уже прочитан для IIR, не читаем дважды.
-        // Контрход тоже приходит снаружи — вычислен вызывающей стороной.
-        moves.sort_by_cached_key(|mv| {
-            // Приоритеты: TT > взятия (MVV-LVA) > превращения > киллеры > история
-            // v1.2.0: TT-ход сверяем и по превращению — два разных превращения
-            // на одном поле больше не получают оба бонус TT-хода
+    ) {
+        for i in 0..move_len {
+            let mv = self.move_pool[ply_idx].moves[i];
+
+            // Ход из TT всегда первым (v1.2.0: сверяем и по превращению —
+            // два разных превращения на одном поле не получают оба бонуса)
             if let Some(tt_mv) = tt_move {
-                if tt_mv.from == mv.from
-                    && tt_mv.to == mv.to
-                    && tt_mv.promotion == mv.promotion
-                {
-                    return -10_000_000;
+                if mv.packed() == tt_mv {
+                    self.move_pool[ply_idx].set_score(i, 10_000_000);
+                    continue;
                 }
             }
 
@@ -1243,10 +1334,10 @@ impl Search {
 
             if mv.captured.is_none() {
                 if ply < MAX_DEPTH {
-                    for (i, killer) in self.killer_moves[ply as usize].iter().enumerate() {
+                    for (kidx, killer) in self.killer_moves[ply as usize].iter().enumerate() {
                         if let Some(k) = killer {
-                            if k.from == mv.from && k.to == mv.to {
-                                score += 1_000_000 - (i as i32) * 100_000;
+                            if *k == mv {
+                                score += 1_000_000 - (kidx as i32) * 100_000;
                                 break;
                             }
                         }
@@ -1255,7 +1346,7 @@ impl Search {
 
                 // Контрход: приоритет между киллерами и историей
                 if let Some(cm) = counter {
-                    if cm.from == mv.from && cm.to == mv.to {
+                    if cm == mv {
                         score += COUNTERMOVE_SCORE;
                     }
                 }
@@ -1272,10 +1363,8 @@ impl Search {
                 score += hist.clamp(-HISTORY_LIMIT, HISTORY_LIMIT);
             }
 
-            -score
-        });
-
-        moves
+            self.move_pool[ply_idx].set_score(i, score);
+        }
     }
 
     fn store_killer_move(&mut self, mv: Move, ply: u8) {
